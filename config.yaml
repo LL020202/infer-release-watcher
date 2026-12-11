@@ -1,0 +1,34 @@
+# infer-release-watcher configuration
+# Sensitive values (FEISHU_WEBHOOK_URL, FEISHU_WEBHOOK_SECRET, GITHUB_TOKEN)
+# must be provided via environment variables or .env file.
+
+poll_interval_seconds: 60        # Daemon polling interval in seconds (recommended: 30-60)
+request_timeout_seconds: 15      # HTTP request timeout in seconds
+timezone: "Asia/Shanghai"        # Display timezone for release timestamps
+state_file: "data/state.json"    # Path to persistent watcher state
+
+card:
+  max_body_chars: 1500           # Max characters of Release Notes in a Feishu card
+  max_body_lines: 25             # Max lines of Release Notes in a Feishu card
+  keyword_prefix: ""             # Optional keyword prefix if Feishu custom keyword security is enabled
+
+defaults:
+  # Only filter using GitHub's official `prerelease` field (drafts are always ignored).
+  # Can be overridden per repository below.
+  include_prerelease: true
+
+repos:
+  - repo: "vllm-project/vllm"
+    display_name: "vLLM"
+    header_color: "blue"
+    include_prerelease: true
+
+  - repo: "sgl-project/sglang"
+    display_name: "SGLang"
+    header_color: "purple"
+    include_prerelease: true
+
+  - repo: "ai-dynamo/dynamo"
+    display_name: "NVIDIA Dynamo"
+    header_color: "green"
+    include_prerelease: false

@@ -1,0 +1,355 @@
+"""Core polling orchestration for monitoring GitHub releases and notifying Feishu."""
+
+from __future__ import annotations
+
+import logging
+import random
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from .feishu_client import FeishuClient, FeishuWebhookError
+from .filter import select_latest_eligible_release, select_new_releases
+from .formatter import build_release_card
+from .github_client import GitHubAPIError, GitHubClient, GitHubRateLimitError
+from .models import AppConfig, Release, RepoConfig, RepoState
+from .state import StateStore
+
+logger = logging.getLogger(__name__)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass
+class RepoCheckReport:
+    """Outcome summary for checking a single repository."""
+
+    repo: str
+    status: str  # "not_modified", "initialized", "up_to_date", "notified", "error"
+    notified_tags: list[str] = field(default_factory=list)
+    latest_eligible_tag: str | None = None
+    dry_run_cards: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None
+
+
+class ReleaseWatcher:
+    """Coordinates GitHub release polling, state persistence, and Feishu delivery."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        github_client: GitHubClient,
+        feishu_client: FeishuClient | None,
+        state_store: StateStore,
+        *,
+        notification_gap_seconds: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.config = config
+        self.github_client = github_client
+        self.feishu_client = feishu_client
+        self.state_store = state_store
+        self._notification_gap_seconds = notification_gap_seconds
+        self._sleep = sleep_fn
+
+    def check_once(self, *, dry_run: bool = False) -> list[RepoCheckReport]:
+        """Run a single check cycle across all configured repositories."""
+        state = self.state_store.load()
+        reports: list[RepoCheckReport] = []
+
+        for repo_config in self.config.repos:
+            report = self._check_repo(repo_config, state, dry_run=dry_run)
+            reports.append(report)
+
+        return reports
+
+    def init_baseline(self, *, force: bool = False) -> list[RepoCheckReport]:
+        """Initialize baseline state for all configured repositories without sending alerts."""
+        state = self.state_store.load()
+        reports: list[RepoCheckReport] = []
+
+        for repo_config in self.config.repos:
+            if not force and repo_config.repo in state.repos:
+                existing = state.repos[repo_config.repo]
+                logger.info(
+                    "Repository %s already initialized (last_tag=%s, tracked=%d); skipping.",
+                    repo_config.repo,
+                    existing.last_tag,
+                    len(existing.seen_release_ids),
+                )
+                reports.append(
+                    RepoCheckReport(
+                        repo=repo_config.repo,
+                        status="up_to_date",
+                        latest_eligible_tag=existing.last_tag,
+                    )
+                )
+                continue
+
+            if force and repo_config.repo in state.repos:
+                del state.repos[repo_config.repo]
+
+            report = self._initialize_repo(repo_config, state)
+            reports.append(report)
+
+        return reports
+
+    def test_notify(
+        self,
+        repo_config: RepoConfig,
+        *,
+        dry_run: bool = False,
+    ) -> tuple[Release, dict[str, Any]]:
+        """Fetch the latest eligible release for a repo and send (or return) a test card."""
+        result = self.github_client.fetch_releases(repo_config.repo, etag=None)
+        eligible = select_latest_eligible_release(result.releases, repo_config)
+        if not eligible:
+            raise RuntimeError(
+                f"No eligible releases found for {repo_config.repo} "
+                f"(include_prerelease={repo_config.include_prerelease})."
+            )
+
+        latest = eligible[0]
+        prev_tag = eligible[1].tag_name if len(eligible) > 1 else None
+        card = build_release_card(
+            repo_config,
+            latest,
+            card_config=self.config.card,
+            timezone_name=self.config.timezone,
+            prev_tag=prev_tag,
+        )
+
+        if not dry_run:
+            if self.feishu_client is None:
+                raise RuntimeError(
+                    "FEISHU_WEBHOOK_URL is not configured; cannot send notification."
+                )
+            self.feishu_client.send_card(card)
+
+        return latest, card
+
+    def run_forever(
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> None:
+        """Continuously poll repositories until stop_event is set."""
+        event = stop_event or threading.Event()
+        interval = self.config.poll_interval_seconds
+        logger.info(
+            "Starting release watcher daemon for %d repos (interval=%ds, dry_run=%s).",
+            len(self.config.repos),
+            interval,
+            dry_run,
+        )
+
+        while not event.is_set():
+            started = time.monotonic()
+            reports = self.check_once(dry_run=dry_run)
+            notified_count = sum(len(r.notified_tags) for r in reports)
+            error_count = sum(1 for r in reports if r.status == "error")
+            elapsed = time.monotonic() - started
+            logger.info(
+                "Poll cycle finished in %.2fs (notified=%d, errors=%d).",
+                elapsed,
+                notified_count,
+                error_count,
+            )
+
+            if event.is_set():
+                break
+
+            jitter = random.uniform(0.0, min(5.0, interval * 0.1))
+            wait_seconds = max(1.0, interval - elapsed + jitter)
+            event.wait(timeout=wait_seconds)
+
+        logger.info("Release watcher daemon stopped cleanly.")
+
+    def _initialize_repo(self, repo_config: RepoConfig, state: Any) -> RepoCheckReport:
+        try:
+            result = self.github_client.fetch_releases(repo_config.repo, etag=None)
+        except (GitHubRateLimitError, GitHubAPIError) as exc:
+            logger.error("Failed to initialize %s: %s", repo_config.repo, exc)
+            return RepoCheckReport(repo=repo_config.repo, status="error", error=str(exc))
+
+        non_drafts = [r for r in result.releases if not r.draft]
+        eligible = select_latest_eligible_release(result.releases, repo_config)
+        latest_tag = eligible[0].tag_name if eligible else None
+
+        repo_state = RepoState(
+            etag=result.etag,
+            last_checked_at=_utc_now_iso(),
+            last_tag=latest_tag,
+        )
+        # Track all fetched non-draft release IDs (oldest -> newest) to prevent historical spam.
+        non_drafts_sorted = sorted(non_drafts, key=lambda rel: (rel.effective_time, rel.id))
+        self.state_store.record_seen(
+            repo_state,
+            [rel.id for rel in non_drafts_sorted],
+            last_tag=latest_tag,
+        )
+        state.repos[repo_config.repo] = repo_state
+        self.state_store.save(state)
+
+        logger.info(
+            "Initialized baseline for %s (latest_eligible=%s, tracked=%d).",
+            repo_config.repo,
+            latest_tag or "none",
+            len(repo_state.seen_release_ids),
+        )
+        return RepoCheckReport(
+            repo=repo_config.repo,
+            status="initialized",
+            latest_eligible_tag=latest_tag,
+        )
+
+    def _check_repo(
+        self,
+        repo_config: RepoConfig,
+        state: Any,
+        *,
+        dry_run: bool,
+    ) -> RepoCheckReport:
+        if repo_config.repo not in state.repos:
+            if dry_run:
+                logger.info(
+                    "[dry-run] Repository %s has no baseline state yet; skipping baseline write.",
+                    repo_config.repo,
+                )
+                return RepoCheckReport(repo=repo_config.repo, status="initialized")
+            return self._initialize_repo(repo_config, state)
+
+        repo_state: RepoState = state.repos[repo_config.repo]
+        try:
+            result = self.github_client.fetch_releases(
+                repo_config.repo,
+                etag=repo_state.etag,
+            )
+        except GitHubRateLimitError as exc:
+            logger.warning("Rate limited while checking %s: %s", repo_config.repo, exc)
+            return RepoCheckReport(repo=repo_config.repo, status="error", error=str(exc))
+        except GitHubAPIError as exc:
+            logger.error("GitHub error while checking %s: %s", repo_config.repo, exc)
+            return RepoCheckReport(repo=repo_config.repo, status="error", error=str(exc))
+
+        if result.not_modified:
+            logger.debug(
+                "%s: 304 Not Modified (rate_limit_remaining=%s).",
+                repo_config.repo,
+                result.rate_limit_remaining,
+            )
+            return RepoCheckReport(
+                repo=repo_config.repo,
+                status="not_modified",
+                latest_eligible_tag=repo_state.last_tag,
+            )
+
+        new_releases = select_new_releases(
+            result.releases,
+            repo_config,
+            repo_state.seen_release_ids,
+        )
+
+        if not new_releases:
+            # Update ETag only when changed so subsequent polls return 304 Not Modified.
+            if not dry_run and result.etag != repo_state.etag:
+                repo_state.etag = result.etag
+                repo_state.last_checked_at = _utc_now_iso()
+                self.state_store.save(state)
+            logger.debug("%s: 200 OK but no new eligible releases.", repo_config.repo)
+            return RepoCheckReport(
+                repo=repo_config.repo,
+                status="up_to_date",
+                latest_eligible_tag=repo_state.last_tag,
+            )
+
+        if not dry_run and self.feishu_client is None:
+            msg = "FEISHU_WEBHOOK_URL is not configured; cannot deliver notifications."
+            logger.error("%s: %s", repo_config.repo, msg)
+            return RepoCheckReport(repo=repo_config.repo, status="error", error=msg)
+
+        notified_tags: list[str] = []
+        dry_run_cards: list[dict[str, Any]] = []
+        prev_tag = repo_state.last_tag
+
+        for idx, release in enumerate(new_releases):
+            card = build_release_card(
+                repo_config,
+                release,
+                card_config=self.config.card,
+                timezone_name=self.config.timezone,
+                prev_tag=prev_tag,
+            )
+
+            if dry_run:
+                logger.info(
+                    "[dry-run] Would notify %s %s (prerelease=%s).",
+                    repo_config.repo,
+                    release.tag_name,
+                    release.prerelease,
+                )
+                notified_tags.append(release.tag_name)
+                dry_run_cards.append(card)
+                prev_tag = release.tag_name
+                continue
+
+            try:
+                assert self.feishu_client is not None
+                self.feishu_client.send_card(card)
+            except FeishuWebhookError as exc:
+                logger.error(
+                    "Failed to send Feishu notification for %s %s: %s "
+                    "(will retry on next cycle without advancing ETag).",
+                    repo_config.repo,
+                    release.tag_name,
+                    exc,
+                )
+                return RepoCheckReport(
+                    repo=repo_config.repo,
+                    status="error",
+                    notified_tags=notified_tags,
+                    latest_eligible_tag=repo_state.last_tag,
+                    error=str(exc),
+                )
+
+            # Persist immediately after each successful delivery to avoid duplicates
+            # if a later release in the same batch fails.
+            self.state_store.record_seen(
+                repo_state,
+                [release.id],
+                last_tag=release.tag_name,
+            )
+            repo_state.last_checked_at = _utc_now_iso()
+            self.state_store.save(state)
+
+            logger.info(
+                "Notified Feishu for %s %s (id=%d, prerelease=%s).",
+                repo_config.repo,
+                release.tag_name,
+                release.id,
+                release.prerelease,
+            )
+            notified_tags.append(release.tag_name)
+            prev_tag = release.tag_name
+
+            if idx + 1 < len(new_releases) and self._notification_gap_seconds > 0:
+                self._sleep(self._notification_gap_seconds)
+
+        # Advance ETag only after every new release in this batch succeeded.
+        if not dry_run:
+            repo_state.etag = result.etag
+            repo_state.last_checked_at = _utc_now_iso()
+            self.state_store.save(state)
+
+        return RepoCheckReport(
+            repo=repo_config.repo,
+            status="notified",
+            notified_tags=notified_tags,
+            latest_eligible_tag=prev_tag,
+            dry_run_cards=dry_run_cards,
+        )

@@ -1,0 +1,91 @@
+name: Watch GitHub Releases
+
+on:
+  schedule:
+    # Run every 5 minutes (GitHub Actions cron may have slight scheduling jitter)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run without sending Feishu messages or updating state"
+        type: boolean
+        default: false
+
+concurrency:
+  group: infer-release-watcher
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python and install dependencies
+        run: |
+          uv python install 3.12
+          uv sync --no-dev
+
+      - name: Restore state.json from watcher-state branch
+        run: |
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin watcher-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin watcher-state
+            git show origin/watcher-state:state.json > data/state.json
+            cp data/state.json data/state.before.json
+            echo "Restored data/state.json from watcher-state branch."
+          else
+            echo "No existing watcher-state branch found; cold start."
+          fi
+
+      - name: Check releases and notify Feishu
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          LOG_LEVEL: INFO
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            uv run infer-watcher --state-file data/state.json run --once --dry-run
+          else
+            uv run infer-watcher --state-file data/state.json run --once
+          fi
+
+      - name: Persist updated state.json to watcher-state branch
+        if: ${{ !cancelled() && inputs.dry_run != true }}
+        run: |
+          if [ ! -f data/state.json ]; then
+            echo "No data/state.json generated; skipping state push."
+            exit 0
+          fi
+
+          if [ -f data/state.before.json ] && cmp -s data/state.json data/state.before.json; then
+            echo "State unchanged; skipping commit."
+            exit 0
+          fi
+
+          WORKTREE_DIR="$(mktemp -d)"
+          if git show-ref --verify --quiet refs/remotes/origin/watcher-state; then
+            git worktree add "$WORKTREE_DIR" -B watcher-state origin/watcher-state
+          else
+            git worktree add --orphan -b watcher-state "$WORKTREE_DIR"
+          fi
+
+          cp data/state.json "$WORKTREE_DIR/state.json"
+          cd "$WORKTREE_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          if git diff --cached --quiet; then
+            echo "No staged changes in watcher-state."
+          else
+            git commit -m "chore(state): update release watcher state [skip ci]"
+            git push origin watcher-state
+          fi
