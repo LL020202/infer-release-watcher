@@ -9,8 +9,9 @@ import httpx
 
 from infer_release_watcher.feishu_client import FeishuClient
 from infer_release_watcher.github_client import GitHubClient
-from infer_release_watcher.models import AppConfig, CardConfig, RepoConfig
+from infer_release_watcher.models import AppConfig, CardConfig, LLMConfig, RepoConfig
 from infer_release_watcher.state import StateStore
+from infer_release_watcher.summarizer import ReleaseSummarizer
 from infer_release_watcher.watcher import ReleaseWatcher
 
 
@@ -220,3 +221,168 @@ def test_single_repo_error_does_not_block_other_repos(tmp_path: Path) -> None:
     assert reports[0].status == "error"
     assert reports[1].status == "initialized"
     assert reports[1].latest_eligible_tag == "v0.5.0"
+
+
+def test_two_card_delivery_with_ai_summary_and_compare_enrichment(tmp_path: Path) -> None:
+    import json
+
+    gh_state = {
+        "etag": 'W/"v1"',
+        "releases": [_release_json(1, "v0.34.0")],
+    }
+    sent_cards: list[dict[str, Any]] = []
+    compare_called = {"value": False}
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if "/compare/" in str(request.url):
+            compare_called["value"] = True
+            return httpx.Response(
+                200,
+                json={
+                    "total_commits": 3,
+                    "files": [{"filename": "vllm/v1/engine.py"}],
+                    "commits": [{"commit": {"message": "perf: speed up decode"}}],
+                },
+            )
+        if request.headers.get("if-none-match") == gh_state["etag"]:
+            return httpx.Response(304, headers={"ETag": gh_state["etag"]})
+        return httpx.Response(
+            200,
+            json=gh_state["releases"],
+            headers={"ETag": gh_state["etag"]},
+        )
+
+    def feishu_handler(request: httpx.Request) -> httpx.Response:
+        sent_cards.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"code": 0, "msg": "success"})
+
+    def llm_handler(_request: httpx.Request) -> httpx.Response:
+        summary_json = {
+            "tldr": "解码速度优化与 V1 引擎改进。",
+            "upgrade_advice": "按需升级",
+            "upgrade_reason": "无破坏性变更。",
+            "optimizations": [{"area": "引擎", "detail": "加速 decode 路径。"}],
+            "new_features": [],
+            "breaking_changes": [],
+            "notable_fixes": [],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps(summary_json, ensure_ascii=False)}]}}
+                ]
+            },
+        )
+
+    llm_cfg = LLMConfig(
+        enabled=True,
+        api_key="test-key",
+        model="gemini-helium",
+        thinking_level="high",
+        compare_enrich_threshold_chars=400,
+    )
+    cfg = AppConfig(
+        poll_interval_seconds=60,
+        request_timeout_seconds=10.0,
+        timezone="Asia/Shanghai",
+        state_file=tmp_path / "state.json",
+        card=CardConfig(),
+        repos=(RepoConfig(repo="vllm-project/vllm", display_name="vLLM"),),
+        llm=llm_cfg,
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+    )
+    watcher = ReleaseWatcher(
+        cfg,
+        GitHubClient(client=httpx.Client(transport=httpx.MockTransport(gh_handler))),
+        FeishuClient(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+            client=httpx.Client(transport=httpx.MockTransport(feishu_handler)),
+        ),
+        StateStore(cfg.state_file),
+        summarizer=ReleaseSummarizer(
+            llm_cfg,
+            client=httpx.Client(transport=httpx.MockTransport(llm_handler)),
+        ),
+        notification_gap_seconds=0.0,
+    )
+
+    watcher.check_once()  # cold-start baseline
+
+    # Publish a release with a very short body -> should trigger compare enrichment + 2 cards
+    gh_state["etag"] = 'W/"v2"'
+    gh_state["releases"] = [
+        _release_json(2, "v0.35.0", published_at="2026-12-10T12:00:00Z"),
+        _release_json(1, "v0.34.0", published_at="2026-12-10T10:00:00Z"),
+    ]
+    reports = watcher.check_once()
+    assert reports[0].status == "notified"
+    assert compare_called["value"] is True
+    assert len(sent_cards) == 2
+    assert "🚀 新版本发布" in sent_cards[0]["card"]["header"]["title"]["content"]
+    assert "🤖 AI 深度解读" in sent_cards[1]["card"]["header"]["title"]["content"]
+
+
+def test_ai_summary_failure_still_delivers_original_card(tmp_path: Path) -> None:
+    import json
+
+    gh_state = {
+        "etag": 'W/"v1"',
+        "releases": [_release_json(1, "v0.34.0")],
+    }
+    sent_cards: list[dict[str, Any]] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("if-none-match") == gh_state["etag"]:
+            return httpx.Response(304, headers={"ETag": gh_state["etag"]})
+        return httpx.Response(
+            200,
+            json=gh_state["releases"],
+            headers={"ETag": gh_state["etag"]},
+        )
+
+    def feishu_handler(request: httpx.Request) -> httpx.Response:
+        sent_cards.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"code": 0, "msg": "success"})
+
+    llm_cfg = LLMConfig(enabled=True, api_key="bad-key", model="gemini-helium")
+    cfg = AppConfig(
+        poll_interval_seconds=60,
+        request_timeout_seconds=10.0,
+        timezone="Asia/Shanghai",
+        state_file=tmp_path / "state.json",
+        card=CardConfig(),
+        repos=(RepoConfig(repo="vllm-project/vllm", display_name="vLLM"),),
+        llm=llm_cfg,
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+    )
+    store = StateStore(cfg.state_file)
+    watcher = ReleaseWatcher(
+        cfg,
+        GitHubClient(client=httpx.Client(transport=httpx.MockTransport(gh_handler))),
+        FeishuClient(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+            client=httpx.Client(transport=httpx.MockTransport(feishu_handler)),
+        ),
+        store,
+        summarizer=ReleaseSummarizer(
+            llm_cfg,
+            max_retries=1,
+            client=httpx.Client(
+                transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="down"))
+            ),
+        ),
+        notification_gap_seconds=0.0,
+    )
+
+    watcher.check_once()
+    gh_state["etag"] = 'W/"v2"'
+    gh_state["releases"] = [
+        _release_json(2, "v0.35.0", published_at="2026-12-10T12:00:00Z"),
+        _release_json(1, "v0.34.0", published_at="2026-12-10T10:00:00Z"),
+    ]
+    reports = watcher.check_once()
+    assert reports[0].status == "notified"
+    assert len(sent_cards) == 1
+    assert "🚀 新版本发布" in sent_cards[0]["card"]["header"]["title"]["content"]
+    assert 2 in store.load().repos["vllm-project/vllm"].seen_release_ids

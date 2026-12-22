@@ -24,6 +24,9 @@ VALID_HEADER_COLORS = frozenset(
     }
 )
 
+VALID_LLM_API_FORMATS = frozenset({"auto", "gemini", "openai"})
+VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+
 
 @dataclass(frozen=True)
 class Release:
@@ -64,6 +67,7 @@ class RepoConfig:
     display_name: str
     header_color: str = "blue"
     include_prerelease: bool = True
+    domain_context: str = ""
 
     @property
     def owner(self) -> str:
@@ -84,6 +88,48 @@ class CardConfig:
 
 
 @dataclass(frozen=True)
+class LLMConfig:
+    """Configuration for optional AI release summarization."""
+
+    enabled: bool = False
+    base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    model: str = "gemini-helium"
+    api_key: str | None = None
+    api_format: str = "auto"
+    thinking_level: str = "high"
+    timeout_seconds: float = 120.0
+    max_input_chars: int = 180000
+    compare_enrich_threshold_chars: int = 400
+
+    @property
+    def is_ready(self) -> bool:
+        """Return True when AI summarization is enabled and has an API key."""
+        return self.enabled and bool(self.api_key)
+
+
+@dataclass(frozen=True)
+class SummaryItem:
+    """Single categorized bullet item inside an AI release summary."""
+
+    area: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ReleaseSummary:
+    """Structured AI summary of a GitHub Release."""
+
+    tldr: str
+    upgrade_advice: str
+    upgrade_reason: str
+    optimizations: tuple[SummaryItem, ...] = ()
+    new_features: tuple[SummaryItem, ...] = ()
+    breaking_changes: tuple[str, ...] = ()
+    notable_fixes: tuple[str, ...] = ()
+    model_used: str = ""
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level application configuration."""
 
@@ -93,6 +139,7 @@ class AppConfig:
     state_file: Path
     card: CardConfig
     repos: tuple[RepoConfig, ...]
+    llm: LLMConfig = field(default_factory=LLMConfig)
     feishu_webhook_url: str | None = None
     feishu_webhook_secret: str | None = None
     github_token: str | None = None

@@ -6,16 +6,18 @@ import logging
 import random
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 
 from .feishu_client import FeishuClient, FeishuWebhookError
 from .filter import select_latest_eligible_release, select_new_releases
-from .formatter import build_release_card
+from .formatter import build_release_card, build_summary_card
 from .github_client import GitHubAPIError, GitHubClient, GitHubRateLimitError
 from .models import AppConfig, Release, RepoConfig, RepoState
 from .state import StateStore
+from .summarizer import ReleaseSummarizer
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +39,7 @@ class RepoCheckReport:
 
 
 class ReleaseWatcher:
-    """Coordinates GitHub release polling, state persistence, and Feishu delivery."""
+    """Coordinates GitHub release polling, state persistence, AI summary, and Feishu delivery."""
 
     def __init__(
         self,
@@ -46,6 +48,7 @@ class ReleaseWatcher:
         feishu_client: FeishuClient | None,
         state_store: StateStore,
         *,
+        summarizer: ReleaseSummarizer | None = None,
         notification_gap_seconds: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -53,6 +56,7 @@ class ReleaseWatcher:
         self.github_client = github_client
         self.feishu_client = feishu_client
         self.state_store = state_store
+        self.summarizer = summarizer
         self._notification_gap_seconds = notification_gap_seconds
         self._sleep = sleep_fn
 
@@ -103,8 +107,8 @@ class ReleaseWatcher:
         repo_config: RepoConfig,
         *,
         dry_run: bool = False,
-    ) -> tuple[Release, dict[str, Any]]:
-        """Fetch the latest eligible release for a repo and send (or return) a test card."""
+    ) -> tuple[Release, list[dict[str, Any]]]:
+        """Fetch the latest eligible release for a repo and send (or return) test card(s)."""
         result = self.github_client.fetch_releases(repo_config.repo, etag=None)
         eligible = select_latest_eligible_release(result.releases, repo_config)
         if not eligible:
@@ -115,22 +119,41 @@ class ReleaseWatcher:
 
         latest = eligible[0]
         prev_tag = eligible[1].tag_name if len(eligible) > 1 else None
-        card = build_release_card(
+
+        original_card = build_release_card(
             repo_config,
             latest,
             card_config=self.config.card,
             timezone_name=self.config.timezone,
             prev_tag=prev_tag,
         )
+        cards: list[dict[str, Any]] = [original_card]
 
         if not dry_run:
             if self.feishu_client is None:
                 raise RuntimeError(
                     "FEISHU_WEBHOOK_URL is not configured; cannot send notification."
                 )
-            self.feishu_client.send_card(card)
+            self.feishu_client.send_card(original_card)
 
-        return latest, card
+        summary_card = self._build_ai_summary_card(repo_config, latest, prev_tag=prev_tag)
+        if summary_card is not None:
+            cards.append(summary_card)
+            if not dry_run:
+                assert self.feishu_client is not None
+                if self._notification_gap_seconds > 0:
+                    self._sleep(self._notification_gap_seconds)
+                try:
+                    self.feishu_client.send_card(summary_card)
+                except FeishuWebhookError as exc:
+                    logger.error(
+                        "Original test card sent, but AI summary card failed for %s %s: %s",
+                        repo_config.repo,
+                        latest.tag_name,
+                        exc,
+                    )
+
+        return latest, cards
 
     def run_forever(
         self,
@@ -142,10 +165,11 @@ class ReleaseWatcher:
         event = stop_event or threading.Event()
         interval = self.config.poll_interval_seconds
         logger.info(
-            "Starting release watcher daemon for %d repos (interval=%ds, dry_run=%s).",
+            "Starting release watcher daemon for %d repos (interval=%ds, dry_run=%s, llm=%s).",
             len(self.config.repos),
             interval,
             dry_run,
+            self.config.llm.is_ready,
         )
 
         while not event.is_set():
@@ -169,6 +193,43 @@ class ReleaseWatcher:
             event.wait(timeout=wait_seconds)
 
         logger.info("Release watcher daemon stopped cleanly.")
+
+    def _build_ai_summary_card(
+        self,
+        repo_config: RepoConfig,
+        release: Release,
+        *,
+        prev_tag: str | None,
+    ) -> dict[str, Any] | None:
+        if self.summarizer is None or not self.config.llm.enabled:
+            return None
+
+        compare_context: str | None = None
+        body_len = len((release.body or "").strip())
+        threshold = self.config.llm.compare_enrich_threshold_chars
+        if prev_tag and threshold > 0 and body_len < threshold:
+            compare_context = self.github_client.fetch_compare_context(
+                repo_config.repo,
+                prev_tag,
+                release.tag_name,
+            )
+
+        summary = self.summarizer.summarize(
+            repo_config,
+            release,
+            prev_tag=prev_tag,
+            compare_context=compare_context,
+        )
+        if summary is None:
+            return None
+
+        return build_summary_card(
+            repo_config,
+            release,
+            summary,
+            card_config=self.config.card,
+            prev_tag=prev_tag,
+        )
 
     def _initialize_repo(self, repo_config: RepoConfig, state: Any) -> RepoCheckReport:
         try:
@@ -278,7 +339,7 @@ class ReleaseWatcher:
         prev_tag = repo_state.last_tag
 
         for idx, release in enumerate(new_releases):
-            card = build_release_card(
+            original_card = build_release_card(
                 repo_config,
                 release,
                 card_config=self.config.card,
@@ -294,13 +355,19 @@ class ReleaseWatcher:
                     release.prerelease,
                 )
                 notified_tags.append(release.tag_name)
-                dry_run_cards.append(card)
+                dry_run_cards.append(original_card)
+                summary_card = self._build_ai_summary_card(
+                    repo_config, release, prev_tag=prev_tag
+                )
+                if summary_card is not None:
+                    dry_run_cards.append(summary_card)
                 prev_tag = release.tag_name
                 continue
 
+            # Step 1: Send the original release card immediately so alerts are never delayed.
             try:
                 assert self.feishu_client is not None
-                self.feishu_client.send_card(card)
+                self.feishu_client.send_card(original_card)
             except FeishuWebhookError as exc:
                 logger.error(
                     "Failed to send Feishu notification for %s %s: %s "
@@ -317,8 +384,7 @@ class ReleaseWatcher:
                     error=str(exc),
                 )
 
-            # Persist immediately after each successful delivery to avoid duplicates
-            # if a later release in the same batch fails.
+            # Persist immediately after original card succeeds to avoid duplicate alerts.
             self.state_store.record_seen(
                 repo_state,
                 [release.id],
@@ -328,12 +394,36 @@ class ReleaseWatcher:
             self.state_store.save(state)
 
             logger.info(
-                "Notified Feishu for %s %s (id=%d, prerelease=%s).",
+                "Notified Feishu (original card) for %s %s (id=%d, prerelease=%s).",
                 repo_config.repo,
                 release.tag_name,
                 release.id,
                 release.prerelease,
             )
+
+            # Step 2: Generate and send the follow-up AI summary card (fail-open).
+            summary_card = self._build_ai_summary_card(
+                repo_config, release, prev_tag=prev_tag
+            )
+            if summary_card is not None:
+                if self._notification_gap_seconds > 0:
+                    self._sleep(self._notification_gap_seconds)
+                try:
+                    self.feishu_client.send_card(summary_card)
+                    logger.info(
+                        "Notified Feishu (AI summary card) for %s %s (model=%s).",
+                        repo_config.repo,
+                        release.tag_name,
+                        self.config.llm.model,
+                    )
+                except FeishuWebhookError as exc:
+                    logger.error(
+                        "Failed to send AI summary card for %s %s (original card already sent): %s",
+                        repo_config.repo,
+                        release.tag_name,
+                        exc,
+                    )
+
             notified_tags.append(release.tag_name)
             prev_tag = release.tag_name
 

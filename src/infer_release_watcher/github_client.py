@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -236,3 +239,88 @@ class GitHubClient:
             )
 
         raise GitHubAPIError(f"GitHub request failed for {repo}: {last_error}")
+
+    def fetch_compare_context(
+        self,
+        repo: str,
+        base_tag: str,
+        head_tag: str,
+        *,
+        max_commits: int = 40,
+    ) -> str | None:
+        """Fetch compact commit & changed-module summary between two tags.
+
+        Used to enrich AI summarization when a release's own notes are sparse.
+        Always fails open (returns None on any HTTP/API error).
+        """
+        if not base_tag or not head_tag or base_tag == head_tag:
+            return None
+
+        compare_spec = f"{quote(base_tag, safe='')}...{quote(head_tag, safe='')}"
+        url = f"{self._api_base}/repos/{repo}/compare/{compare_spec}"
+        headers: dict[str, str] = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "infer-release-watcher/0.1.0",
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+
+        try:
+            response = self._client.get(url, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.warning("GitHub compare request failed for %s (%s): %s", repo, compare_spec, exc)
+            return None
+
+        if response.status_code != 200:
+            logger.debug(
+                "GitHub compare unavailable for %s (%s): HTTP %d",
+                repo,
+                compare_spec,
+                response.status_code,
+            )
+            return None
+
+        try:
+            data = response.json()
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        total_commits = data.get("total_commits")
+        commits = data.get("commits") or []
+        files = data.get("files") or []
+
+        lines: list[str] = [f"Compare {base_tag}...{head_tag} (total_commits={total_commits})"]
+
+        if isinstance(files, list) and files:
+            dir_counter: Counter[str] = Counter()
+            for f in files:
+                if not isinstance(f, dict):
+                    continue
+                filename = str(f.get("filename") or "")
+                parts = filename.split("/")
+                module = "/".join(parts[:2]) if len(parts) >= 2 else filename
+                if module:
+                    dir_counter[module] += 1
+            if dir_counter:
+                top_modules = ", ".join(
+                    f"{mod} ({cnt})" for mod, cnt in dir_counter.most_common(12)
+                )
+                lines.append(f"Top changed modules: {top_modules}")
+
+        if isinstance(commits, list) and commits:
+            lines.append("Recent commit subjects:")
+            for item in commits[:max_commits]:
+                if not isinstance(item, dict):
+                    continue
+                commit_obj = item.get("commit")
+                if not isinstance(commit_obj, dict):
+                    continue
+                msg = str(commit_obj.get("message") or "").strip()
+                first_line = msg.splitlines()[0].strip() if msg else ""
+                if first_line:
+                    lines.append(f"- {first_line}")
+
+        return "\n".join(lines) if len(lines) > 1 else None

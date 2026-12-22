@@ -1,6 +1,6 @@
 # infer-release-watcher configuration
-# Sensitive values (FEISHU_WEBHOOK_URL, FEISHU_WEBHOOK_SECRET, GITHUB_TOKEN)
-# must be provided via environment variables or .env file.
+# Sensitive values (FEISHU_WEBHOOK_URL, FEISHU_WEBHOOK_SECRET, GITHUB_TOKEN, LLM_API_KEY)
+# must be provided via environment variables / GitHub Actions Secrets or .env file.
 
 poll_interval_seconds: 60        # Daemon polling interval in seconds (recommended: 30-60)
 request_timeout_seconds: 15      # HTTP request timeout in seconds
@@ -8,9 +8,21 @@ timezone: "Asia/Shanghai"        # Display timezone for release timestamps
 state_file: "data/state.json"    # Path to persistent watcher state
 
 card:
-  max_body_chars: 1500           # Max characters of Release Notes in a Feishu card
-  max_body_lines: 25             # Max lines of Release Notes in a Feishu card
+  max_body_chars: 1500           # Max characters of Release Notes in the original Feishu card
+  max_body_lines: 25             # Max lines of Release Notes in the original Feishu card
   keyword_prefix: ""             # Optional keyword prefix if Feishu custom keyword security is enabled
+
+llm:
+  # Controlled via GitHub Actions Variables / env vars:
+  # LLM_SUMMARY_ENABLED, LLM_BASE_URL, LLM_MODEL, LLM_THINKING_LEVEL, LLM_API_FORMAT, LLM_API_KEY
+  enabled: false
+  base_url: "https://generativelanguage.googleapis.com/v1beta"
+  model: "gemini-helium"
+  api_format: "auto"             # "auto" | "gemini" | "openai"
+  thinking_level: "high"         # Gemini thinking depth: minimal | low | medium | high | xhigh
+  timeout_seconds: 120           # Longer timeout for high-thinking deep analysis
+  max_input_chars: 180000        # Full changelog context budget before safety truncation
+  compare_enrich_threshold_chars: 400  # Fetch GitHub Compare commits if release notes are shorter
 
 defaults:
   # Only filter using GitHub's official `prerelease` field (drafts are always ignored).
@@ -22,13 +34,27 @@ repos:
     display_name: "vLLM"
     header_color: "blue"
     include_prerelease: true
+    domain_context: >-
+      vLLM 是主流开源 LLM 推理引擎。请重点识别：V1 引擎调度与架构演进、
+      PagedAttention/FlashAttention/FlashInfer/Triton/CUTLASS 算子优化、
+      TP/PP/DP/EP(Expert Parallelism) 分布式与 P/D 分离、Speculative Decoding、
+      FP8/FP4/INT4/AWQ/GPTQ 量化、新旗舰模型与多模态支持、以及 CUDA/ROCm/Blackwell/Hopper/Python/Docker 镜像依赖变更。
 
   - repo: "sgl-project/sglang"
     display_name: "SGLang"
     header_color: "purple"
     include_prerelease: true
+    domain_context: >-
+      SGLang 是高性能结构化生成与大模型推理框架。请重点识别：RadixAttention 前缀缓存、
+      Zero-Overhead CPU Scheduler、Cache-Aware Router、DP Attention / DeepEP / MoE 优化、
+      SGL-Kernel 算子更新、Eagle/MTP 投机解码、P/D 分离、量化与新模型/多模态支持、以及破坏性参数变更。
 
   - repo: "ai-dynamo/dynamo"
     display_name: "NVIDIA Dynamo"
     header_color: "green"
     include_prerelease: false
+    domain_context: >-
+      NVIDIA Dynamo 是面向大规模分布式数据中心的推理编排框架。请重点识别：
+      Frontend / Global Router / KV-Aware Routing / Planner 弹性扩缩容、
+      Disaggregated Serving (P/D 分离) 与 NIXL KV 传输、多后端集成 (vLLM/SGLang/TensorRT-LLM)、
+      Kubernetes Operator / NIM 镜像升级、以及安全与运维配置破坏性变更。

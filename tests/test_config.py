@@ -36,6 +36,49 @@ def test_load_default_project_config() -> None:
     assert by_repo["vllm-project/vllm"].include_prerelease is True
     assert by_repo["sgl-project/sglang"].include_prerelease is True
     assert by_repo["ai-dynamo/dynamo"].include_prerelease is False
+    assert "V1" in by_repo["vllm-project/vllm"].domain_context
+    assert cfg.llm.enabled is False
+    assert cfg.llm.model == "gemini-helium"
+    assert cfg.llm.thinking_level == "high"
+
+
+def test_llm_env_overrides(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("repos:\n  - repo: 'org/a'\n", encoding="utf-8")
+    cfg = load_config(
+        cfg_file,
+        env={
+            "LLM_SUMMARY_ENABLED": "true",
+            "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/",
+            "LLM_MODEL": "gemini-helium",
+            "LLM_THINKING_LEVEL": "high",
+            "LLM_API_KEY": "AIza-secret",
+        },
+        load_dotenv_file=False,
+    )
+    assert cfg.llm.enabled is True
+    assert cfg.llm.is_ready is True
+    assert cfg.llm.base_url == "https://generativelanguage.googleapis.com/v1beta"
+    assert cfg.llm.model == "gemini-helium"
+    assert cfg.llm.thinking_level == "high"
+    assert cfg.llm.api_key == "AIza-secret"
+
+
+def test_invalid_llm_env_raises(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("repos:\n  - repo: 'org/a'\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="LLM_SUMMARY_ENABLED"):
+        load_config(
+            cfg_file,
+            env={"LLM_SUMMARY_ENABLED": "maybe"},
+            load_dotenv_file=False,
+        )
+    with pytest.raises(ConfigError, match="thinking_level"):
+        load_config(
+            cfg_file,
+            env={"LLM_THINKING_LEVEL": "ultra"},
+            load_dotenv_file=False,
+        )
 
 
 def test_defaults_inherited_and_overridden(tmp_path: Path) -> None:

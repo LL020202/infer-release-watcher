@@ -79,3 +79,35 @@ def test_fetch_releases_raises_rate_limit_error() -> None:
     with pytest.raises(GitHubRateLimitError) as exc_info:
         client.fetch_releases("vllm-project/vllm")
     assert exc_info.value.reset_at == 1765400000
+
+
+def test_fetch_compare_context_summarizes_modules_and_commits() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "total_commits": 2,
+                "files": [
+                    {"filename": "vllm/v1/engine/core.py"},
+                    {"filename": "vllm/v1/worker/gpu_runner.py"},
+                    {"filename": "csrc/quantization/fp8.cu"},
+                ],
+                "commits": [
+                    {"commit": {"message": "perf: fuse FP8 quantization kernel\n\nDetails"}},
+                    {"commit": {"message": "fix: avoid KV cache leak on preemption"}},
+                ],
+            },
+        )
+
+    client = GitHubClient(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    ctx = client.fetch_compare_context("vllm-project/vllm", "v0.34.0", "v0.35.0")
+    assert ctx is not None
+    assert "total_commits=2" in ctx
+    assert "vllm/v1 (2)" in ctx
+    assert "perf: fuse FP8 quantization kernel" in ctx
+
+    # Non-200 fails open cleanly
+    err_client = GitHubClient(
+        client=httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(404)))
+    )
+    assert err_client.fetch_compare_context("vllm-project/vllm", "v0.34.0", "v0.35.0") is None

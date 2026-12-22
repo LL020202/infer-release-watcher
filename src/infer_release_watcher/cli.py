@@ -17,6 +17,7 @@ from .feishu_client import FeishuClient
 from .github_client import GitHubClient
 from .models import AppConfig, RepoConfig
 from .state import StateStore
+from .summarizer import ReleaseSummarizer
 from .watcher import ReleaseWatcher
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fetch releases and print Feishu card JSON without sending or mutating state.",
     )
+    run_parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Disable AI summary card for this run regardless of LLM_SUMMARY_ENABLED.",
+    )
 
     # init
     init_parser = subparsers.add_parser(
@@ -96,7 +102,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # test-notify
     test_parser = subparsers.add_parser(
         "test-notify",
-        help="Send (or preview with --dry-run) a Feishu card for the latest release.",
+        help="Send (or preview with --dry-run) Feishu card(s) for the latest release.",
     )
     test_group = test_parser.add_mutually_exclusive_group(required=True)
     test_group.add_argument(
@@ -111,7 +117,12 @@ def _build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print generated Feishu webhook JSON payload without sending.",
+        help="Print generated Feishu webhook JSON payload(s) without sending.",
+    )
+    test_parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Skip AI summary card for this test run.",
     )
 
     return parser
@@ -135,7 +146,8 @@ def _create_watcher(
     config: AppConfig,
     *,
     require_feishu: bool,
-) -> tuple[ReleaseWatcher, GitHubClient, FeishuClient | None]:
+    enable_llm: bool = True,
+) -> tuple[ReleaseWatcher, GitHubClient, FeishuClient | None, ReleaseSummarizer | None]:
     if require_feishu and not config.feishu_webhook_url:
         raise ConfigError(
             "FEISHU_WEBHOOK_URL environment variable is required. "
@@ -154,9 +166,25 @@ def _create_watcher(
             timeout=config.request_timeout_seconds,
         )
 
+    summarizer: ReleaseSummarizer | None = None
+    if enable_llm and config.llm.enabled:
+        if not config.llm.api_key:
+            logger.warning(
+                "LLM_SUMMARY_ENABLED is true, but LLM_API_KEY is empty; "
+                "only original release cards will be sent until LLM_API_KEY is configured."
+            )
+        else:
+            summarizer = ReleaseSummarizer(config.llm)
+
     state_store = StateStore(config.state_file)
-    watcher = ReleaseWatcher(config, github_client, feishu_client, state_store)
-    return watcher, github_client, feishu_client
+    watcher = ReleaseWatcher(
+        config,
+        github_client,
+        feishu_client,
+        state_store,
+        summarizer=summarizer,
+    )
+    return watcher, github_client, feishu_client, summarizer
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -177,7 +205,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if command == "init":
-        watcher, gh, fs = _create_watcher(config, require_feishu=False)
+        watcher, gh, fs, llm = _create_watcher(
+            config, require_feishu=False, enable_llm=False
+        )
         try:
             reports = watcher.init_baseline(force=args.force)
             for report in reports:
@@ -193,6 +223,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             gh.close()
             if fs:
                 fs.close()
+            if llm:
+                llm.close()
 
     if command == "test-notify":
         try:
@@ -201,7 +233,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.all
                 else [_resolve_repo_config(config, args.repo)]
             )
-            watcher, gh, fs = _create_watcher(config, require_feishu=not args.dry_run)
+            watcher, gh, fs, llm = _create_watcher(
+                config,
+                require_feishu=not args.dry_run,
+                enable_llm=not args.no_llm,
+            )
         except ConfigError as exc:
             logger.error("%s", exc)
             return 2
@@ -210,32 +246,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             for repo_cfg in targets:
                 try:
-                    release, card = watcher.test_notify(repo_cfg, dry_run=args.dry_run)
+                    release, cards = watcher.test_notify(repo_cfg, dry_run=args.dry_run)
                 except Exception as exc:
                     logger.error("test-notify failed for %s: %s", repo_cfg.repo, exc)
                     exit_code = 1
                     continue
 
                 if args.dry_run:
-                    payload = {"msg_type": "interactive", "card": card}
-                    print(f"=== {repo_cfg.repo} ({release.tag_name}) ===")
-                    print(json.dumps(payload, indent=2, ensure_ascii=False))
+                    for idx, card in enumerate(cards, start=1):
+                        label = "original" if idx == 1 else "ai-summary"
+                        payload = {"msg_type": "interactive", "card": card}
+                        print(f"=== {repo_cfg.repo} ({release.tag_name}) [{label}] ===")
+                        print(json.dumps(payload, indent=2, ensure_ascii=False))
                 else:
+                    card_desc = (
+                        "2 cards: original + AI summary"
+                        if len(cards) > 1
+                        else "1 card: original"
+                    )
                     print(
                         f"[SENT] {repo_cfg.repo} {release.tag_name} "
-                        f"(prerelease={release.prerelease})"
+                        f"(prerelease={release.prerelease}, {card_desc})"
                     )
             return exit_code
         finally:
             gh.close()
             if fs:
                 fs.close()
+            if llm:
+                llm.close()
 
     # Default: run
     dry_run = bool(getattr(args, "dry_run", False))
     once = bool(getattr(args, "once", False))
+    no_llm = bool(getattr(args, "no_llm", False))
     try:
-        watcher, gh, fs = _create_watcher(config, require_feishu=not dry_run)
+        watcher, gh, fs, llm = _create_watcher(
+            config,
+            require_feishu=not dry_run,
+            enable_llm=not no_llm,
+        )
     except ConfigError as exc:
         logger.error("%s", exc)
         return 2
@@ -276,6 +326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         gh.close()
         if fs:
             fs.close()
+        if llm:
+            llm.close()
 
 
 if __name__ == "__main__":

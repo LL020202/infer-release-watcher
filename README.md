@@ -1,6 +1,6 @@
 # infer-release-watcher
 
-准实时监控开源推理框架 GitHub 仓库的 Release 版本发布，并通过**飞书群自定义机器人**发送排版精美的**飞书交互卡片**提醒。
+准实时监控开源推理框架 GitHub 仓库的 Release 版本发布，并通过**飞书群自定义机器人**发送**原文精选卡片 + AI 架构级深度解读卡片**。
 
 默认监控仓库：
 - [`vllm-project/vllm`](https://github.com/vllm-project/vllm)（默认推送全部非 Draft Release）
@@ -12,10 +12,12 @@
 ## 核心特性
 
 - **准实时 & 不消耗配额**：使用 GitHub Releases API + `ETag` (`If-None-Match`) 条件请求，`304 Not Modified` 不扣减 API 限额，支持 30~60 秒高频轮询。
+- **双卡片推送机制**：
+  1. **第一条卡片（秒达）**：保留原始 Release Notes 精选摘要卡片，含版本元信息与 Diff 按钮，零延迟触达群成员。
+  2. **第二条卡片（AI 深度解读，可选开关）**：调用 **`gemini-helium`**（默认 `thinkingLevel: high`，支持 Gemini 原生协议及任意 OpenAI 兼容端点）对**完整未截断的 Release Notes**（正文过短时自动补拉 GitHub Compare Commit 摘要）进行架构级分析，输出结构化中文解读（核心速览、升级建议、性能/算子/并行优化、新模型与特性、红色破坏性变更预警、关键修复）。
+- **Fail-Open 高可靠**：AI 开关关闭、未填密钥或接口超时异常时，不影响第一条原文卡片正常发送，绝不漏推。
 - **官方字段精准过滤**：始终跳过 `draft`，仅依据 GitHub 官方 `prerelease` 字段过滤，不做 Tag 正则硬过滤，不会误伤类似 `v0.33.0rc3` 的正式发版；支持在 `config.yaml` 中按仓库自由覆盖。
-- **首次启动防刷屏**：初次运行自动记录基线状态，不刷屏历史版本；提供 `test-notify` 命令随时手动测试卡片效果。
-- **可靠送达与不漏推**：飞书发送成功并确认返回 `code == 0` 后才落盘状态与推进 `ETag`；网络或服务异常时自动在下一轮重试，同时通过临时文件 + `os.replace` 保证 `state.json` 原子写入。
-- **飞书交互卡片**：支持自定义机器人 HMAC-SHA256 签名校验、自动清洗截断超长 Markdown、中文时区时间、**查看 Release 详情**及**查看代码对比 (Diff)** 快捷按钮。
+- **首次启动防刷屏**：初次运行自动记录基线状态，不刷屏历史版本；支持本地 CLI 或 GitHub Actions 网页一键 `test_repo` 测试。
 - **双部署模式**：支持本地/服务器 Docker 常驻守护进程（准实时），也内置 GitHub Actions 定时任务（零服务器成本）。
 
 ---
@@ -29,7 +31,37 @@
 
 ---
 
-## 第二步：本地快速运行与验证
+## 部署方式 A：GitHub Actions 定时运行（零服务器成本，推荐）
+
+将本项目推送到你自己的 GitHub 仓库（公开仓库享有无限免费 Actions 时长），进入 **Settings → Secrets and variables → Actions** 配置：
+
+### 1. Secrets（加密凭据）
+| Name | 必填 | 说明 |
+| --- | --- | --- |
+| `FEISHU_WEBHOOK_URL` | 是 | 飞书群自定义机器人 Webhook 地址 |
+| `FEISHU_WEBHOOK_SECRET` | 可选 | 开启飞书签名校验时必填 |
+| `LLM_API_KEY` | 可选 | 开启 AI 总结时的 Gemini（或其他兼容接口）API Key |
+
+> `GITHUB_TOKEN` 由 GitHub Actions 内置自动提供，无需手动创建。
+
+### 2. Variables（明文配置，随时一键开关/换模型，下一次运行立即生效）
+| Name | 默认预配置值 | 说明 |
+| --- | --- | --- |
+| `LLM_SUMMARY_ENABLED` | `true` | AI 总结总开关：`true` 开启第二条 AI 深度解读卡片，`false` 关闭 |
+| `LLM_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | Gemini API 地址（未来换代理或 OpenAI 兼容站直接改此项） |
+| `LLM_MODEL` | `gemini-helium` | 模型名称 |
+| `LLM_THINKING_LEVEL` | `high` | Gemini 思考深度（`minimal` / `low` / `medium` / `high` / `xhigh`） |
+| `LLM_API_FORMAT` *(可选)* | `auto` | 自动识别协议（含 `generativelanguage.googleapis.com` 且不含 `/openai` 走 Gemini 原生，否则走 OpenAI 兼容） |
+
+### 3. 网页一键测试与日常运行
+- 工作流默认每 5 分钟运行一次（`*/5 * * * *`），状态保存在独立孤儿分支 `watcher-state` 的 `state.json` 中，不污染 `main` 分支。
+- 填好 `LLM_API_KEY` 后，可进入 **Actions → Watch GitHub Releases → Run workflow**：
+  - 在 `test_repo` 填入 `vllm-project/vllm`（或 `sgl-project/sglang` / `ai-dynamo/dynamo`），点击运行即可向飞书群发送该仓库最新版本的「原文卡片 + AI 深度解读卡片」双卡片测试（不改写 `state.json`）；
+  - 若同时勾选 `dry_run`，则仅在 Actions 日志中打印卡片 JSON，不实际发消息。
+
+---
+
+## 部署方式 B：本地运行与 Docker Compose 常驻（准实时）
 
 确保已安装 [`uv`](https://docs.astral.sh/uv/)（Python >= 3.9）。
 
@@ -37,93 +69,25 @@
 # 1. 安装依赖
 uv sync
 
-# 2. 创建环境变量文件并填入飞书 Webhook（以及推荐填写 GITHUB_TOKEN）
+# 2. 创建环境变量文件并填入飞书 Webhook、GITHUB_TOKEN 与可选 LLM_API_KEY
 cp .env.example .env
-# 编辑 .env 填入 FEISHU_WEBHOOK_URL / FEISHU_WEBHOOK_SECRET / GITHUB_TOKEN
 
 # 3. 本地预览卡片 JSON（不发飞书、不改状态）
 uv run infer-watcher test-notify --repo vllm-project/vllm --dry-run
 
-# 4. 真实发送一条最新版本测试卡片到飞书群，检查排版与签名校验
+# 4. 真实发送最新版本测试卡片（原文 + AI 解读）到飞书群
 uv run infer-watcher test-notify --repo vllm-project/vllm
 
-# 5. 初始化所有仓库基线（静默记录当前版本，不刷屏历史版本）
+# 5. 初始化所有仓库基线并启动常驻监控
 uv run infer-watcher init
-
-# 6. 启动常驻监控（默认每 60 秒轮询一次）
 uv run infer-watcher run
 ```
 
-> **提示**：配置一个无需勾选任何额外权限的 GitHub Public Personal Access Token 到 `GITHUB_TOKEN`，可将 GitHub API 有效限额从 60 次/小时提升至 5,000 次/小时。
-
----
-
-## 部署方式 A：Docker Compose 常驻运行（推荐，准实时）
-
-适合部署在 Linux VPS、公司内网机器或本地开发机：
-
+Docker Compose 常驻部署：
 ```bash
-cp .env.example .env
-# 编辑 .env 填入 FEISHU_WEBHOOK_URL、FEISHU_WEBHOOK_SECRET、GITHUB_TOKEN
-
-# 后台构建并启动
 docker compose up -d --build
-
-# 查看实时日志
 docker compose logs -f
 ```
-
-`docker-compose.yml` 会将本地 `./config.yaml` 只读挂载进容器，并将运行状态持久化到 `./data/state.json`。修改 `config.yaml` 后执行 `docker compose restart` 即可生效。
-
----
-
-## 部署方式 B：GitHub Actions 定时运行（零服务器成本）
-
-将本项目推送到你自己的 GitHub 仓库（公开或私有均可），然后：
-
-1. 进入仓库 **Settings → Secrets and variables → Actions → New repository secret**，添加：
-   - `FEISHU_WEBHOOK_URL`（必填）
-   - `FEISHU_WEBHOOK_SECRET`（如果开启了飞书签名校验，必填）
-   - `GITHUB_TOKEN` 无需手动配置，Workflow 会自动使用内置 Token。
-2. 进入仓库 **Actions** 页面，启用 **Watch GitHub Releases** 工作流。
-   - 默认每 5 分钟运行一次（`*/5 * * * *`）。
-   - 状态文件自动保存在独立的孤儿分支 `watcher-state` 的 `state.json` 中，不会污染 `main` 分支历史；无版本变更时不会产生多余提交。
-   - 可随时点击 **Run workflow** 手动触发一次（支持勾选 `dry_run` 进行演练）。
-
----
-
-## 配置说明 (`config.yaml`)
-
-```yaml
-poll_interval_seconds: 60        # 常驻模式轮询间隔（秒），建议 30~60
-request_timeout_seconds: 15      # 单次 HTTP 超时（秒）
-timezone: "Asia/Shanghai"        # 卡片展示时区
-state_file: "data/state.json"    # 状态文件路径
-
-card:
-  max_body_chars: 1500           # Release Notes 最大字符数
-  max_body_lines: 25             # Release Notes 最大行数
-  keyword_prefix: ""             # 飞书自定义关键词前缀（可选）
-
-defaults:
-  include_prerelease: true       # 默认是否包含 GitHub prerelease 版本
-
-repos:
-  - repo: "vllm-project/vllm"
-    display_name: "vLLM"
-    header_color: "blue"
-    include_prerelease: true
-  - repo: "sgl-project/sglang"
-    display_name: "SGLang"
-    header_color: "purple"
-    include_prerelease: true
-  - repo: "ai-dynamo/dynamo"
-    display_name: "NVIDIA Dynamo"
-    header_color: "green"
-    include_prerelease: false
-```
-
-如需新增监控仓库，只需在 `repos` 列表下追加一项即可；首次检测到该新仓库时同样会自动建立基线，不会刷屏旧版本。
 
 ---
 
@@ -133,9 +97,9 @@ repos:
 | --- | --- |
 | `uv run infer-watcher run` | 常驻守护进程模式（支持 `Ctrl+C` / `SIGTERM` 优雅退出） |
 | `uv run infer-watcher run --once` | 执行单次检查后退出（适用于 cron / GitHub Actions） |
-| `uv run infer-watcher run --interval 30` | 以自定义轮询间隔（30 秒）运行 |
+| `uv run infer-watcher run --once --no-llm` | 临时关闭 AI 总结执行单次检查 |
 | `uv run infer-watcher init` | 为未初始化的仓库建立基线状态（`--force` 可强制重建） |
-| `uv run infer-watcher test-notify --repo vllm-project/vllm` | 发送指定仓库最新版本测试卡片到飞书群 |
+| `uv run infer-watcher test-notify --repo vllm-project/vllm` | 发送指定仓库最新版本的测试卡片（原文 + AI 总结） |
 | `uv run infer-watcher test-notify --all --dry-run` | 预览全部仓库最新版本的飞书卡片 JSON |
 
 ---

@@ -10,6 +10,10 @@ on:
         description: "Dry run without sending Feishu messages or updating state"
         type: boolean
         default: false
+      test_repo:
+        description: "Optional: test latest release card(s) for one repo (e.g. vllm-project/vllm) without changing state"
+        type: string
+        default: ""
 
 concurrency:
   group: infer-release-watcher
@@ -34,6 +38,7 @@ jobs:
           uv sync --no-dev
 
       - name: Restore state.json from watcher-state branch
+        if: ${{ inputs.test_repo == '' }}
         run: |
           mkdir -p data
           if git ls-remote --exit-code --heads origin watcher-state >/dev/null 2>&1; then
@@ -50,16 +55,32 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          LLM_SUMMARY_ENABLED: ${{ vars.LLM_SUMMARY_ENABLED }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_THINKING_LEVEL: ${{ vars.LLM_THINKING_LEVEL }}
+          LLM_API_FORMAT: ${{ vars.LLM_API_FORMAT }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          TEST_REPO: ${{ inputs.test_repo }}
+          DRY_RUN: ${{ inputs.dry_run }}
           LOG_LEVEL: INFO
         run: |
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            uv run infer-watcher --state-file data/state.json run --once --dry-run
+          if [ -n "$TEST_REPO" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              uv run infer-watcher test-notify --repo "$TEST_REPO" --dry-run
+            else
+              uv run infer-watcher test-notify --repo "$TEST_REPO"
+            fi
           else
-            uv run infer-watcher --state-file data/state.json run --once
+            if [ "$DRY_RUN" = "true" ]; then
+              uv run infer-watcher --state-file data/state.json run --once --dry-run
+            else
+              uv run infer-watcher --state-file data/state.json run --once
+            fi
           fi
 
       - name: Persist updated state.json to watcher-state branch
-        if: ${{ !cancelled() && inputs.dry_run != true }}
+        if: ${{ !cancelled() && inputs.dry_run != true && inputs.test_repo == '' }}
         run: |
           if [ ! -f data/state.json ]; then
             echo "No data/state.json generated; skipping state push."

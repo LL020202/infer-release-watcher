@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from .models import CardConfig, Release, RepoConfig
+from .models import CardConfig, Release, ReleaseSummary, RepoConfig
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 AUTOLINK_RE = re.compile(r"<(https?://[^>]+)>")
@@ -211,6 +211,161 @@ def build_release_card(
                 {
                     "tag": "plain_text",
                     "content": f"infer-release-watcher · {repo_config.repo}",
+                }
+            ],
+        }
+    )
+
+    return {
+        "config": {
+            "wide_screen_mode": True,
+            "enable_forward": True,
+        },
+        "header": {
+            "title": {
+                "tag": "plain_text",
+                "content": header_title,
+            },
+            "template": header_color,
+        },
+        "elements": elements,
+    }
+
+
+def _format_upgrade_advice(advice: str, reason: str) -> str:
+    color_map = {
+        "建议重点关注": "red",
+        "按需升级": "blue",
+        "例行修复": "green",
+    }
+    color = color_map.get(advice, "blue")
+    badge = f"<font color='{color}'>**{advice}**</font>"
+    return f"**📌 升级建议**：{badge} — {reason}" if reason else f"**📌 升级建议**：{badge}"
+
+
+def build_summary_card(
+    repo_config: RepoConfig,
+    release: Release,
+    summary: ReleaseSummary,
+    *,
+    card_config: CardConfig,
+    prev_tag: str | None = None,
+) -> dict[str, Any]:
+    """Build the second Feishu Interactive Card displaying structured AI analysis."""
+    header_color = "orange" if summary.breaking_changes else "indigo"
+    prefix = f"{card_config.keyword_prefix} " if card_config.keyword_prefix else ""
+    header_title = f"{prefix}🤖 AI 深度解读 | {repo_config.display_name} {release.tag_name}"
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": f"**💡 核心速览**\n{summary.tldr}",
+            },
+        },
+        {
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": _format_upgrade_advice(summary.upgrade_advice, summary.upgrade_reason),
+            },
+        },
+    ]
+
+    if summary.optimizations:
+        lines = [f"- **[{item.area}]** {item.detail}" for item in summary.optimizations]
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": "**⚡ 性能与核心引擎优化**\n" + "\n".join(lines),
+                    },
+                },
+            ]
+        )
+
+    if summary.new_features:
+        lines = [f"- **[{item.area}]** {item.detail}" for item in summary.new_features]
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": "**✨ 新模型与核心特性**\n" + "\n".join(lines),
+                    },
+                },
+            ]
+        )
+
+    if summary.breaking_changes:
+        lines = [f"- <font color='red'>{item}</font>" for item in summary.breaking_changes]
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": "**⚠️ 破坏性变更与升级注意**\n" + "\n".join(lines),
+                    },
+                },
+            ]
+        )
+
+    if summary.notable_fixes:
+        lines = [f"- {item}" for item in summary.notable_fixes]
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": "**🛠️ 关键修复与稳定性**\n" + "\n".join(lines),
+                    },
+                },
+            ]
+        )
+
+    elements.append({"tag": "hr"})
+
+    actions: list[dict[str, Any]] = [
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "查看 Release 原文"},
+            "type": "primary",
+            "url": release.html_url,
+        }
+    ]
+    if prev_tag and prev_tag != release.tag_name:
+        diff_label = f"查看代码对比 ({prev_tag} → {release.tag_name})"
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": diff_label},
+                "type": "default",
+                "url": build_compare_url(repo_config.repo, prev_tag, release.tag_name),
+            }
+        )
+
+    elements.append({"tag": "action", "actions": actions})
+    model_label = summary.model_used or "LLM"
+    elements.append(
+        {
+            "tag": "note",
+            "elements": [
+                {
+                    "tag": "plain_text",
+                    "content": (
+                        f"AI 深度总结由 {model_label} 生成 · "
+                        f"infer-release-watcher · {repo_config.repo}"
+                    ),
                 }
             ],
         }

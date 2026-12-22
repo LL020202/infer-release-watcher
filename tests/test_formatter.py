@@ -4,8 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from infer_release_watcher.formatter import build_release_card, markdown_to_lark_md
-from infer_release_watcher.models import CardConfig, Release, RepoConfig
+from infer_release_watcher.formatter import (
+    build_release_card,
+    build_summary_card,
+    markdown_to_lark_md,
+)
+from infer_release_watcher.models import (
+    CardConfig,
+    Release,
+    ReleaseSummary,
+    RepoConfig,
+    SummaryItem,
+)
 
 
 def _sample_release(*, prerelease: bool = False, body: str = "", name: str = "v0.8.5") -> Release:
@@ -103,3 +113,48 @@ def test_build_release_card_prerelease_uses_orange_header() -> None:
     action_block = next(el for el in card["elements"] if el["tag"] == "action")
     # Without prev_tag, only the Release details button is included
     assert len(action_block["actions"]) == 1
+
+
+def test_build_summary_card_highlights_breaking_changes_and_model() -> None:
+    repo_cfg = RepoConfig(repo="ai-dynamo/dynamo", display_name="NVIDIA Dynamo")
+    release = _sample_release(body="full body")
+    summary = ReleaseSummary(
+        tldr="升级 NIM 基础镜像并修复大音频流帧边界问题。",
+        upgrade_advice="建议重点关注",
+        upgrade_reason="包含基础镜像升级与 Transformers 上限调整。",
+        optimizations=(
+            SummaryItem(area="传输与调度", detail="优化 P/D 分离场景下的滚动升级稳定性。"),
+        ),
+        new_features=(SummaryItem(area="生态集成", detail="集成 AISim 0.14.0 正式版。"),),
+        breaking_changes=("Transformers 版本上限锁定在 < 5.25.0。",),
+        notable_fixes=("修复超大音频上传返回 connection error 而非 HTTP 413 的问题。",),
+        model_used="gemini-helium",
+    )
+
+    card = build_summary_card(
+        repo_cfg,
+        release,
+        summary,
+        card_config=CardConfig(),
+        prev_tag="v0.8.4",
+    )
+    assert card["header"]["template"] == "orange"
+    assert "🤖 AI 深度解读 | NVIDIA Dynamo v0.8.5" in card["header"]["title"]["content"]
+    all_text = "\n".join(
+        el["text"]["content"] for el in card["elements"] if el.get("tag") == "div"
+    )
+    assert "升级 NIM 基础镜像" in all_text
+    assert "<font color='red'>Transformers 版本上限锁定在 < 5.25.0。</font>" in all_text
+    assert "gemini-helium" in card["elements"][-1]["elements"][0]["content"]
+
+    # Without breaking changes, header uses indigo
+    clean_summary = ReleaseSummary(
+        tldr="常规性能优化。",
+        upgrade_advice="按需升级",
+        upgrade_reason="无破坏性变更。",
+        model_used="gemini-helium",
+    )
+    clean_card = build_summary_card(
+        repo_cfg, release, clean_summary, card_config=CardConfig()
+    )
+    assert clean_card["header"]["template"] == "indigo"

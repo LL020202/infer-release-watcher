@@ -12,9 +12,19 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 from dotenv import find_dotenv, load_dotenv
 
-from .models import VALID_HEADER_COLORS, AppConfig, CardConfig, RepoConfig
+from .models import (
+    VALID_HEADER_COLORS,
+    VALID_LLM_API_FORMATS,
+    VALID_THINKING_LEVELS,
+    AppConfig,
+    CardConfig,
+    LLMConfig,
+    RepoConfig,
+)
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 class ConfigError(ValueError):
@@ -25,6 +35,17 @@ def _require_bool(value: Any, field_name: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"Field '{field_name}' must be a boolean, got {type(value).__name__}.")
     return value
+
+
+def _parse_env_bool(value: str, field_name: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in TRUTHY_VALUES:
+        return True
+    if normalized in FALSY_VALUES:
+        return False
+    raise ConfigError(
+        f"Environment variable '{field_name}' must be a boolean (true/false), got '{value}'."
+    )
 
 
 def _require_int(value: Any, field_name: str, minimum: int = 1) -> int:
@@ -47,6 +68,78 @@ def _clean_env(env: Mapping[str, str], key: str) -> str | None:
         return None
     stripped = val.strip()
     return stripped if stripped else None
+
+
+def _load_llm_config(raw: dict[str, Any], env_map: Mapping[str, str]) -> LLMConfig:
+    llm_raw = raw.get("llm") or {}
+    if not isinstance(llm_raw, dict):
+        raise ConfigError("Field 'llm' must be a YAML mapping.")
+
+    enabled_env = _clean_env(env_map, "LLM_SUMMARY_ENABLED")
+    if enabled_env is not None:
+        enabled = _parse_env_bool(enabled_env, "LLM_SUMMARY_ENABLED")
+    else:
+        enabled = _require_bool(llm_raw.get("enabled", False), "llm.enabled")
+
+    base_url = (
+        _clean_env(env_map, "LLM_BASE_URL")
+        or str(
+            llm_raw.get("base_url") or "https://generativelanguage.googleapis.com/v1beta"
+        ).strip()
+    )
+    if not base_url.startswith(("https://", "http://")):
+        raise ConfigError("LLM base_url (LLM_BASE_URL) must start with 'https://' or 'http://'.")
+
+    model = (
+        _clean_env(env_map, "LLM_MODEL")
+        or str(llm_raw.get("model") or "gemini-helium").strip()
+    )
+    if not model:
+        raise ConfigError("LLM model (LLM_MODEL) must be non-empty.")
+
+    api_format = (
+        _clean_env(env_map, "LLM_API_FORMAT")
+        or str(llm_raw.get("api_format") or "auto").strip()
+    ).lower()
+    if api_format not in VALID_LLM_API_FORMATS:
+        raise ConfigError(
+            f"LLM api_format '{api_format}' is invalid; "
+            f"supported values: {', '.join(sorted(VALID_LLM_API_FORMATS))}."
+        )
+
+    thinking_level = (
+        _clean_env(env_map, "LLM_THINKING_LEVEL")
+        or str(llm_raw.get("thinking_level") or "high").strip()
+    ).lower()
+    if thinking_level not in VALID_THINKING_LEVELS:
+        raise ConfigError(
+            f"LLM thinking_level '{thinking_level}' is invalid; "
+            f"supported values: {', '.join(sorted(VALID_THINKING_LEVELS))}."
+        )
+
+    timeout_seconds = _require_positive_number(
+        llm_raw.get("timeout_seconds", 120), "llm.timeout_seconds"
+    )
+    max_input_chars = _require_int(
+        llm_raw.get("max_input_chars", 180000), "llm.max_input_chars", minimum=1000
+    )
+    compare_enrich_threshold_chars = _require_int(
+        llm_raw.get("compare_enrich_threshold_chars", 400),
+        "llm.compare_enrich_threshold_chars",
+        minimum=0,
+    )
+
+    return LLMConfig(
+        enabled=enabled,
+        base_url=base_url.rstrip("/"),
+        model=model,
+        api_key=_clean_env(env_map, "LLM_API_KEY"),
+        api_format=api_format,
+        thinking_level=thinking_level,
+        timeout_seconds=timeout_seconds,
+        max_input_chars=max_input_chars,
+        compare_enrich_threshold_chars=compare_enrich_threshold_chars,
+    )
 
 
 def load_config(
@@ -159,14 +252,18 @@ def load_config(
             entry.get("include_prerelease", default_include_prerelease),
             f"repos[{idx}].include_prerelease",
         )
+        domain_context = str(entry.get("domain_context") or "").strip()
         repo_configs.append(
             RepoConfig(
                 repo=repo_name,
                 display_name=display_name,
                 header_color=header_color,
                 include_prerelease=include_prerelease,
+                domain_context=domain_context,
             )
         )
+
+    llm_config = _load_llm_config(raw, env_map)
 
     webhook_url = _clean_env(env_map, "FEISHU_WEBHOOK_URL")
     if webhook_url is not None and not webhook_url.startswith(("https://", "http://")):
@@ -179,6 +276,7 @@ def load_config(
         state_file=state_file,
         card=card,
         repos=tuple(repo_configs),
+        llm=llm_config,
         feishu_webhook_url=webhook_url,
         feishu_webhook_secret=_clean_env(env_map, "FEISHU_WEBHOOK_SECRET"),
         github_token=_clean_env(env_map, "GITHUB_TOKEN"),
