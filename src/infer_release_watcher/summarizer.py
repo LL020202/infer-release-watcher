@@ -11,7 +11,15 @@ from typing import Any
 
 import httpx
 
-from .models import LLMConfig, Release, ReleaseSummary, RepoConfig, SummaryItem
+from .models import (
+    FeatureRow,
+    LLMConfig,
+    PerfRow,
+    Release,
+    ReleaseSummary,
+    RepoConfig,
+    SummaryItem,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,26 +29,27 @@ CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IG
 SYSTEM_PROMPT = """你是一位资深的 LLM 推理基础设施架构师（专精 vLLM、SGLang、NVIDIA Dynamo、
 GPU Kernel、KV Cache、分布式推理与在线 Serving 运维）。
 你的任务是阅读开源推理框架的 GitHub Release Notes（以及可能附带的 Compare Commit 摘要），
-为工程团队提炼高信噪比的**中文技术变更解读**。
+同时产出两类高度结构化的中文内容：
+- **面向飞书精华卡片的极简速览**（让群成员 3 秒读完决定是否点开详情）
+- **面向精排 Markdown 文档站的深度技术明细**（便于架构评审、硬件选型与版本升级）
 
 核心要求：
-1. **重工程价值，拒绝流水账翻译**：不要逐条翻译 PR 标题，也不要堆砌琐碎的文档/CI/测试改动或
+1. **重工程价值，拒绝流水账翻译**：不要逐条翻译 PR 标题，不要堆砌琐碎的文档/CI/测试改动或
    无意义的 PR 编号；将同类改动归并提炼为清晰的架构/性能/运维结论。
-2. **保留硬核技术细节**：务必保留具体的性能提升指标、新支持的模型名称、量化格式（FP8/FP4/INT4）、
-   算子/引擎组件（FlashInfer/DeepEP/RadixAttention/NIXL/V1 Engine）、硬件架构
-   （Blackwell/Hopper/ROCm）以及依赖版本跃迁（Python/CUDA/PyTorch/Transformers 等）。
-3. **显式预警破坏性变更**：任何 API/CLI 参数废弃或移除、默认行为变化、CUDA/Python/镜像升级、
-   迁移步骤，必须单独放入 `breaking_changes`，便于研发评估上线风险。
-4. **严格忠于原文**：不得编造原文或 Commit 中未提及的功能或性能数据；若某个分类没有实质内容，
-   对应数组返回空数组 `[]`。
-5. **输出精炼紧凑**：必须返回严格符合 Schema 的 JSON 对象（中文表述，专业术语保留英文原文）。
-   - `tldr`：不超过 85 字，一句话定性本版本最核心的变化。
-   - `upgrade_advice`：只能是以下三者之一：`建议重点关注`、`按需升级`、`例行修复`。
-   - `upgrade_reason`：不超过 65 字，说明给出该建议的核心依据。
-   - `optimizations`：最多 5 条（性能、算子、调度、内存/KV Cache、分布式/P-D 分离、硬件后端优化）。
-   - `new_features`：最多 5 条（新模型、多模态、量化、API/协议、生态与运维新能力）。
-   - `breaking_changes`：最多 5 条（破坏性变更、废弃项、关键基础镜像/依赖升级）。
-   - `notable_fixes`：最多 4 条（影响稳定性、精度、OOM、死锁或分布式通信的高价值修复）。
+2. **飞书短句看点 (`card_highlights`) 严格控长**：
+   - 提炼 3~5 条最具代表性的短句看点。
+   - **每条严格控制在 40 个字以内**，一条只讲一件事，**严禁用分号拼接大长段**。
+3. **深度报告结构化表格保留硬核细节**：
+   - `perf_table`：提取硬件/算子/Kernel/并行/量化/调度优化（平台/组件、优化项、收益说明），
+     保留具体数字、芯片架构（Blackwell/Hopper/MI355X/ROCm）与组件版本（CUDA/FlashInfer/DeepEP）。
+   - `feature_table`：提取新支持的旗舰模型、多模态、量化、API 与编排特性（类别、模型或特性、亮点）。
+   - `engine_details`：按子系统（调度、KV Cache、分布式/P-D 分离、NIXL/Operator、依赖栈）分组解读。
+4. **显式预警破坏性变更与升级检查项**：
+   - 任何 API/CLI 参数废弃或移除、默认行为变化、CUDA/Python/PyTorch/镜像升级，必须放入
+     `breaking_changes`。
+   - 若升级前需执行核对或改造动作（驱动/依赖、参数替换、重建镜像），给出可勾选 `upgrade_checklist`。
+5. **严格忠于原文**：不得编造原文或 Commit 中未提及的功能或性能数据；若某个分类确实没有实质内容，
+   对应数组返回空数组 `[]`。必须输出严格符合 Schema 的 JSON，不要包含额外文字。
 """
 
 SUMMARY_JSON_SCHEMA: dict[str, Any] = {
@@ -48,7 +57,7 @@ SUMMARY_JSON_SCHEMA: dict[str, Any] = {
     "properties": {
         "tldr": {
             "type": "string",
-            "description": "一句话定性本次发布最核心的变化（中文，<=85字）",
+            "description": "一句话定性本次发布最核心的变化（中文，<=80字）",
         },
         "upgrade_advice": {
             "type": "string",
@@ -57,34 +66,68 @@ SUMMARY_JSON_SCHEMA: dict[str, Any] = {
         },
         "upgrade_reason": {
             "type": "string",
-            "description": "给出该升级建议的简明工程依据（中文，<=65字）",
+            "description": "给出该升级建议的简明工程依据（中文，<=60字）",
         },
-        "optimizations": {
+        "card_highlights": {
             "type": "array",
-            "description": "性能、引擎、算子、调度、并行、硬件等核心优化（最多5条）",
+            "description": "飞书精华卡片 3~5 条极短看点（每条 <=40 字、单句、禁止分号拼长段）",
+            "items": {"type": "string"},
+        },
+        "perf_table": {
+            "type": "array",
+            "description": "硬件/算子/引擎性能优化明细表（最多 8 行）",
             "items": {
                 "type": "object",
                 "properties": {
-                    "area": {
+                    "platform": {
                         "type": "string",
-                        "description": "所属子系统或维度，如 算子与性能 / 调度与KV缓存 / 硬件适配",
+                        "description": "硬件平台或核心组件（如 Blackwell/Hopper/ROCm/FlashInfer）",
                     },
-                    "detail": {"type": "string", "description": "具体优化内容与技术收益"},
+                    "optimization": {
+                        "type": "string",
+                        "description": "具体优化项或算子/调度改动",
+                    },
+                    "impact": {
+                        "type": "string",
+                        "description": "实测性能收益、吞吐/延迟改善或技术效果说明",
+                    },
                 },
-                "required": ["area", "detail"],
+                "required": ["platform", "optimization", "impact"],
             },
         },
-        "new_features": {
+        "feature_table": {
             "type": "array",
-            "description": "新模型、多模态、量化、API、编排与生态新特性（最多5条）",
+            "description": "新模型与核心特性明细表（最多 10 行）",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "类别，如 新模型 / 多模态 / 量化 / API / 编排与运维",
+                    },
+                    "item": {
+                        "type": "string",
+                        "description": "模型名或特性名称",
+                    },
+                    "highlight": {
+                        "type": "string",
+                        "description": "核心亮点与适用场景/后端支持",
+                    },
+                },
+                "required": ["category", "item", "highlight"],
+            },
+        },
+        "engine_details": {
+            "type": "array",
+            "description": "引擎调度、分布式/P-D 分离、KV 管理与依赖栈深度分组解读（最多 6 条）",
             "items": {
                 "type": "object",
                 "properties": {
                     "area": {
                         "type": "string",
-                        "description": "特性维度，如 新模型支持 / 量化与多模态 / API与生态",
+                        "description": "子系统或模块名（如 V1 调度 / 分布式与P-D分离 / 依赖栈）",
                     },
-                    "detail": {"type": "string", "description": "具体新增能力"},
+                    "detail": {"type": "string", "description": "详细架构变动与影响分析"},
                 },
                 "required": ["area", "detail"],
             },
@@ -94,9 +137,14 @@ SUMMARY_JSON_SCHEMA: dict[str, Any] = {
             "description": "破坏性变更、废弃参数、CUDA/Python/依赖或镜像大版本变动（无则空数组）",
             "items": {"type": "string"},
         },
+        "upgrade_checklist": {
+            "type": "array",
+            "description": "研发升级前的可执行检查项（最多 5 条，无则空数组）",
+            "items": {"type": "string"},
+        },
         "notable_fixes": {
             "type": "array",
-            "description": "影响线上稳定性、精度、OOM 或分布式通信的高价值修复（最多4条）",
+            "description": "影响线上稳定性、精度、OOM 或分布式通信的高价值修复（最多 5 条）",
             "items": {"type": "string"},
         },
     },
@@ -104,9 +152,12 @@ SUMMARY_JSON_SCHEMA: dict[str, Any] = {
         "tldr",
         "upgrade_advice",
         "upgrade_reason",
-        "optimizations",
-        "new_features",
+        "card_highlights",
+        "perf_table",
+        "feature_table",
+        "engine_details",
         "breaking_changes",
+        "upgrade_checklist",
         "notable_fixes",
     ],
 }
@@ -168,21 +219,73 @@ def _strip_code_fence(text: str) -> str:
     return stripped
 
 
-def _normalize_items(raw_items: Any, limit: int = 5) -> tuple[SummaryItem, ...]:
+def _clean_single_line(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split()).strip()
+
+
+def _normalize_items(raw_items: Any, limit: int = 6) -> tuple[SummaryItem, ...]:
     if not isinstance(raw_items, list):
         return ()
     result: list[SummaryItem] = []
     for item in raw_items:
         if isinstance(item, dict):
-            area = str(item.get("area") or "核心变更").strip()
-            detail = str(item.get("detail") or "").strip()
+            area = _clean_single_line(item.get("area") or "核心变更") or "核心变更"
+            detail = _clean_single_line(item.get("detail") or "")
             if detail:
                 result.append(SummaryItem(area=area, detail=detail))
         elif isinstance(item, str) and item.strip():
-            result.append(SummaryItem(area="核心变更", detail=item.strip()))
+            result.append(SummaryItem(area="核心变更", detail=_clean_single_line(item)))
         if len(result) >= limit:
             break
     return tuple(result)
+
+
+def _normalize_perf_table(raw_items: Any, limit: int = 8) -> tuple[PerfRow, ...]:
+    if not isinstance(raw_items, list):
+        return ()
+    rows: list[PerfRow] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        platform = _clean_single_line(item.get("platform") or "通用") or "通用"
+        optimization = _clean_single_line(item.get("optimization") or "")
+        impact = _clean_single_line(item.get("impact") or "")
+        if optimization:
+            rows.append(
+                PerfRow(
+                    platform=platform,
+                    optimization=optimization,
+                    impact=impact or "—",
+                )
+            )
+        if len(rows) >= limit:
+            break
+    return tuple(rows)
+
+
+def _normalize_feature_table(raw_items: Any, limit: int = 10) -> tuple[FeatureRow, ...]:
+    if not isinstance(raw_items, list):
+        return ()
+    rows: list[FeatureRow] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        category = _clean_single_line(item.get("category") or "特性") or "特性"
+        name = _clean_single_line(item.get("item") or "")
+        highlight = _clean_single_line(item.get("highlight") or "")
+        if name:
+            rows.append(
+                FeatureRow(
+                    category=category,
+                    item=name,
+                    highlight=highlight or "—",
+                )
+            )
+        if len(rows) >= limit:
+            break
+    return tuple(rows)
 
 
 def _normalize_str_list(raw_items: Any, limit: int = 5) -> tuple[str, ...]:
@@ -191,16 +294,34 @@ def _normalize_str_list(raw_items: Any, limit: int = 5) -> tuple[str, ...]:
     result: list[str] = []
     for item in raw_items:
         if isinstance(item, str):
-            cleaned = item.strip()
+            cleaned = _clean_single_line(item)
             if cleaned:
                 result.append(cleaned)
         elif isinstance(item, dict):
-            detail = str(item.get("detail") or item.get("text") or "").strip()
+            detail = _clean_single_line(item.get("detail") or item.get("text") or "")
             if detail:
                 result.append(detail)
         if len(result) >= limit:
             break
     return tuple(result)
+
+
+def _fallback_card_highlights(
+    perf_table: tuple[PerfRow, ...],
+    feature_table: tuple[FeatureRow, ...],
+    engine_details: tuple[SummaryItem, ...],
+) -> tuple[str, ...]:
+    """Synthesize short card bullets if a model omits `card_highlights`."""
+    bullets: list[str] = []
+    for row in perf_table[:2]:
+        bullets.append(f"{row.platform}：{row.optimization}")
+    for row in feature_table[:2]:
+        bullets.append(f"{row.category}：{row.item}")
+    for detail in engine_details:
+        if len(bullets) >= 5:
+            break
+        bullets.append(f"{detail.area}：{detail.detail}")
+    return tuple(b[:42] + ("…" if len(b) > 42 else "") for b in bullets[:5])
 
 
 def parse_summary_json(raw_text: str, *, model_used: str) -> ReleaseSummary | None:
@@ -211,7 +332,6 @@ def parse_summary_json(raw_text: str, *, model_used: str) -> ReleaseSummary | No
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:
-        # Attempt to salvage the outermost JSON object if extra text surrounded it.
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start == -1 or end <= start:
@@ -224,22 +344,40 @@ def parse_summary_json(raw_text: str, *, model_used: str) -> ReleaseSummary | No
     if not isinstance(data, dict):
         return None
 
-    tldr = str(data.get("tldr") or "").strip()
+    tldr = _clean_single_line(data.get("tldr") or "")
     if not tldr:
         return None
 
-    advice = str(data.get("upgrade_advice") or "按需升级").strip()
+    advice = _clean_single_line(data.get("upgrade_advice") or "按需升级")
     if advice not in {"建议重点关注", "按需升级", "例行修复"}:
         advice = "按需升级"
+
+    perf_table = _normalize_perf_table(data.get("perf_table"), limit=8)
+    feature_table = _normalize_feature_table(data.get("feature_table"), limit=10)
+    engine_details = _normalize_items(data.get("engine_details"), limit=6)
+
+    # Backward compatibility with legacy schema fields (`optimizations` / `new_features`)
+    if not engine_details and (data.get("optimizations") or data.get("new_features")):
+        legacy_items = list(_normalize_items(data.get("optimizations"), limit=4)) + list(
+            _normalize_items(data.get("new_features"), limit=4)
+        )
+        engine_details = tuple(legacy_items[:6])
+
+    card_highlights = _normalize_str_list(data.get("card_highlights"), limit=5)
+    if not card_highlights:
+        card_highlights = _fallback_card_highlights(perf_table, feature_table, engine_details)
 
     return ReleaseSummary(
         tldr=tldr,
         upgrade_advice=advice,
-        upgrade_reason=str(data.get("upgrade_reason") or "").strip(),
-        optimizations=_normalize_items(data.get("optimizations"), limit=5),
-        new_features=_normalize_items(data.get("new_features"), limit=5),
-        breaking_changes=_normalize_str_list(data.get("breaking_changes"), limit=5),
-        notable_fixes=_normalize_str_list(data.get("notable_fixes"), limit=4),
+        upgrade_reason=_clean_single_line(data.get("upgrade_reason") or ""),
+        card_highlights=card_highlights,
+        perf_table=perf_table,
+        feature_table=feature_table,
+        engine_details=engine_details,
+        breaking_changes=_normalize_str_list(data.get("breaking_changes"), limit=6),
+        upgrade_checklist=_normalize_str_list(data.get("upgrade_checklist"), limit=5),
+        notable_fixes=_normalize_str_list(data.get("notable_fixes"), limit=5),
         model_used=model_used,
     )
 

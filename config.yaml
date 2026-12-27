@@ -24,6 +24,14 @@ llm:
   max_input_chars: 180000        # Full changelog context budget before safety truncation
   compare_enrich_threshold_chars: 400  # Fetch GitHub Compare commits if release notes are shorter
 
+report:
+  # Controlled via GitHub Actions Variables / env vars:
+  # REPORT_ENABLED, REPORT_BASE_URL, REPORT_OUTPUT_DIR, REPORT_BRANCH
+  enabled: true
+  output_dir: "docs"
+  base_url: ""                   # e.g. https://LL020202.github.io/infer-release-watcher/#/reports
+  branch: "main"
+
 defaults:
   # Only filter using GitHub's official `prerelease` field (drafts are always ignored).
   # Can be overridden per repository below.
@@ -31,6 +39,7 @@ defaults:
 
 repos:
   - repo: "vllm-project/vllm"
+    slug: "vllm"
     display_name: "vLLM"
     header_color: "blue"
     include_prerelease: true
@@ -41,6 +50,7 @@ repos:
       FP8/FP4/INT4/AWQ/GPTQ 量化、新旗舰模型与多模态支持、以及 CUDA/ROCm/Blackwell/Hopper/Python/Docker 镜像依赖变更。
 
   - repo: "sgl-project/sglang"
+    slug: "sglang"
     display_name: "SGLang"
     header_color: "purple"
     include_prerelease: true
@@ -50,6 +60,7 @@ repos:
       SGL-Kernel 算子更新、Eagle/MTP 投机解码、P/D 分离、量化与新模型/多模态支持、以及破坏性参数变更。
 
   - repo: "ai-dynamo/dynamo"
+    slug: "dynamo"
     display_name: "NVIDIA Dynamo"
     header_color: "green"
     include_prerelease: false

@@ -243,6 +243,13 @@ def _format_upgrade_advice(advice: str, reason: str) -> str:
     return f"**📌 升级建议**：{badge} — {reason}" if reason else f"**📌 升级建议**：{badge}"
 
 
+def _clip_bullet(text: str, max_chars: int = 48) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip("，、；;, ") + "…"
+
+
 def build_summary_card(
     repo_config: RepoConfig,
     release: Release,
@@ -250,11 +257,12 @@ def build_summary_card(
     *,
     card_config: CardConfig,
     prev_tag: str | None = None,
+    report_url: str | None = None,
 ) -> dict[str, Any]:
-    """Build the second Feishu Interactive Card displaying structured AI analysis."""
+    """Build the slim, 3-second scannable second Feishu Interactive Card."""
     header_color = "orange" if summary.breaking_changes else "indigo"
     prefix = f"{card_config.keyword_prefix} " if card_config.keyword_prefix else ""
-    header_title = f"{prefix}🤖 AI 深度解读 | {repo_config.display_name} {release.tag_name}"
+    header_title = f"{prefix}🤖 AI 精华速览 | {repo_config.display_name} {release.tag_name}"
 
     elements: list[dict[str, Any]] = [
         {
@@ -273,38 +281,12 @@ def build_summary_card(
         },
     ]
 
-    if summary.optimizations:
-        lines = [f"- **[{item.area}]** {item.detail}" for item in summary.optimizations]
-        elements.extend(
-            [
-                {"tag": "hr"},
-                {
-                    "tag": "div",
-                    "text": {
-                        "tag": "lark_md",
-                        "content": "**⚡ 性能与核心引擎优化**\n" + "\n".join(lines),
-                    },
-                },
-            ]
-        )
-
-    if summary.new_features:
-        lines = [f"- **[{item.area}]** {item.detail}" for item in summary.new_features]
-        elements.extend(
-            [
-                {"tag": "hr"},
-                {
-                    "tag": "div",
-                    "text": {
-                        "tag": "lark_md",
-                        "content": "**✨ 新模型与核心特性**\n" + "\n".join(lines),
-                    },
-                },
-            ]
-        )
-
     if summary.breaking_changes:
-        lines = [f"- <font color='red'>{item}</font>" for item in summary.breaking_changes]
+        shown = summary.breaking_changes[:3]
+        lines = [f"- <font color='red'>{item}</font>" for item in shown]
+        if len(summary.breaking_changes) > 3:
+            extra = len(summary.breaking_changes) - 3
+            lines.append(f"- *其余 {extra} 项破坏性变更请点击下方完整报告查看*")
         elements.extend(
             [
                 {"tag": "hr"},
@@ -312,14 +294,15 @@ def build_summary_card(
                     "tag": "div",
                     "text": {
                         "tag": "lark_md",
-                        "content": "**⚠️ 破坏性变更与升级注意**\n" + "\n".join(lines),
+                        "content": "**⚠️ 破坏性变更预警**\n" + "\n".join(lines),
                     },
                 },
             ]
         )
 
-    if summary.notable_fixes:
-        lines = [f"- {item}" for item in summary.notable_fixes]
+    highlights = summary.card_highlights[:5]
+    if highlights:
+        lines = [f"- {_clip_bullet(item, max_chars=48)}" for item in highlights]
         elements.extend(
             [
                 {"tag": "hr"},
@@ -327,7 +310,7 @@ def build_summary_card(
                     "tag": "div",
                     "text": {
                         "tag": "lark_md",
-                        "content": "**🛠️ 关键修复与稳定性**\n" + "\n".join(lines),
+                        "content": "**✨ 核心看点**\n" + "\n".join(lines),
                     },
                 },
             ]
@@ -335,14 +318,24 @@ def build_summary_card(
 
     elements.append({"tag": "hr"})
 
-    actions: list[dict[str, Any]] = [
+    actions: list[dict[str, Any]] = []
+    if report_url:
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "📖 查看完整深度解读报告"},
+                "type": "primary",
+                "url": report_url,
+            }
+        )
+    actions.append(
         {
             "tag": "button",
             "text": {"tag": "plain_text", "content": "查看 Release 原文"},
-            "type": "primary",
+            "type": "default" if report_url else "primary",
             "url": release.html_url,
         }
-    ]
+    )
     if prev_tag and prev_tag != release.tag_name:
         diff_label = f"查看代码对比 ({prev_tag} → {release.tag_name})"
         actions.append(
@@ -363,8 +356,10 @@ def build_summary_card(
                 {
                     "tag": "plain_text",
                     "content": (
-                        f"AI 深度总结由 {model_label} 生成 · "
-                        f"infer-release-watcher · {repo_config.repo}"
+                        f"AI 精华速览由 {model_label} 生成 · "
+                        f"完整表格与架构明细请见深度报告"
+                        if report_url
+                        else f"AI 精华速览由 {model_label} 生成 · {repo_config.repo}"
                     ),
                 }
             ],

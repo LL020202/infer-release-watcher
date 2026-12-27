@@ -40,6 +40,26 @@ def test_load_default_project_config() -> None:
     assert cfg.llm.enabled is False
     assert cfg.llm.model == "gemini-helium"
     assert cfg.llm.thinking_level == "high"
+    assert cfg.report.enabled is True
+    assert by_repo["vllm-project/vllm"].effective_slug == "vllm"
+    assert by_repo["ai-dynamo/dynamo"].effective_slug == "dynamo"
+
+
+def test_report_env_overrides(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("repos:\n  - repo: 'org/a'\n", encoding="utf-8")
+    cfg = load_config(
+        cfg_file,
+        env={
+            "REPORT_ENABLED": "true",
+            "REPORT_BASE_URL": "https://user.github.io/repo/#/reports/",
+            "GITHUB_REPOSITORY": "user/repo",
+        },
+        load_dotenv_file=False,
+    )
+    assert cfg.report.enabled is True
+    assert cfg.report.base_url == "https://user.github.io/repo/#/reports"
+    assert cfg.report.fallback_repo == "user/repo"
 
 
 def test_llm_env_overrides(tmp_path: Path) -> None:

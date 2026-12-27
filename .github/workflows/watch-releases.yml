@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run without sending Feishu messages or updating state"
+        description: "Dry run without sending Feishu messages or updating repo/state"
         type: boolean
         default: false
       test_repo:
-        description: "Optional: test latest release card(s) for one repo (e.g. vllm-project/vllm) without changing state"
+        description: "Optional: test latest release (e.g. vllm-project/vllm) with report archive & cards"
         type: string
         default: ""
 
@@ -50,9 +50,10 @@ jobs:
             echo "No existing watcher-state branch found; cold start."
           fi
 
-      - name: Check releases and notify Feishu
+      - name: Stage 1 - Check releases, send original card & generate reports
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           LLM_SUMMARY_ENABLED: ${{ vars.LLM_SUMMARY_ENABLED }}
@@ -61,21 +62,24 @@ jobs:
           LLM_THINKING_LEVEL: ${{ vars.LLM_THINKING_LEVEL }}
           LLM_API_FORMAT: ${{ vars.LLM_API_FORMAT }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          REPORT_ENABLED: ${{ vars.REPORT_ENABLED }}
+          REPORT_BASE_URL: ${{ vars.REPORT_BASE_URL }}
           TEST_REPO: ${{ inputs.test_repo }}
           DRY_RUN: ${{ inputs.dry_run }}
           LOG_LEVEL: INFO
         run: |
+          mkdir -p data
           if [ -n "$TEST_REPO" ]; then
             if [ "$DRY_RUN" = "true" ]; then
               uv run infer-watcher test-notify --repo "$TEST_REPO" --dry-run
             else
-              uv run infer-watcher test-notify --repo "$TEST_REPO"
+              uv run infer-watcher test-notify --repo "$TEST_REPO" --defer-summary-file data/pending_summaries.json
             fi
           else
             if [ "$DRY_RUN" = "true" ]; then
               uv run infer-watcher --state-file data/state.json run --once --dry-run
             else
-              uv run infer-watcher --state-file data/state.json run --once
+              uv run infer-watcher --state-file data/state.json run --once --defer-summary-file data/pending_summaries.json
             fi
           fi
 
@@ -110,3 +114,36 @@ jobs:
             git commit -m "chore(state): update release watcher state [skip ci]"
             git push origin watcher-state
           fi
+
+      - name: Commit & push generated Markdown reports to main
+        if: ${{ !cancelled() && inputs.dry_run != true }}
+        run: |
+          if [ -z "$(git status --porcelain docs/)" ]; then
+            echo "No docs/ report changes; skipping commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/
+          if git diff --cached --quiet; then
+            echo "No staged changes in docs/."
+            exit 0
+          fi
+
+          git commit -m "docs(reports): archive release report(s) [skip ci]"
+          git pull --rebase origin main
+          git push origin main
+
+      - name: Stage 2 - Wait for Pages & send deferred AI summary cards
+        if: ${{ !cancelled() && inputs.dry_run != true }}
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          LOG_LEVEL: INFO
+        run: |
+          if [ ! -f data/pending_summaries.json ]; then
+            echo "No deferred AI summary cards to send."
+            exit 0
+          fi
+          uv run infer-watcher send-deferred --file data/pending_summaries.json --wait-pages-seconds 60

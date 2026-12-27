@@ -43,17 +43,36 @@ def _valid_summary_dict() -> dict[str, object]:
         "tldr": "vLLM v0.35.0 带来 Blackwell FP8 优化与多款旗舰模型，镜像升级至 Python 3.14。",
         "upgrade_advice": "建议重点关注",
         "upgrade_reason": "包含 CUDA 13.2 与 Python 3.14 镜像升级，建议评估依赖兼容后再升级。",
-        "optimizations": [
+        "card_highlights": [
+            "新增 DeepSeek-V4.1 与 Kimi K3.1 Pro 全链路推理支持",
+            "默认 CUDA 升级至 13.2.1 并集成 FlashInfer 0.7.6",
+            "官方 Docker 镜像默认切换至 Python 3.14",
+        ],
+        "perf_table": [
             {
-                "area": "算子与硬件",
-                "detail": "CUDA 默认构建升级至 13.2.1，集成 FlashInfer 0.7.6.post1。",
+                "platform": "CUDA / Blackwell",
+                "optimization": "升级至 CUDA 13.2.1 与 FlashInfer 0.7.6.post1",
+                "impact": "显著提升 FP8/FP4 解码吞吐与算子覆盖度",
             }
         ],
-        "new_features": [
-            {"area": "新模型支持", "detail": "新增 DeepSeek-V4.1 与 Kimi K3.1 Pro 全链路推理支持。"}
+        "feature_table": [
+            {
+                "category": "新模型",
+                "item": "Kimi K3.1 Pro",
+                "highlight": "Blackwell 与 MI355X 支持 P/D 分离及 GQA DSpark",
+            }
+        ],
+        "engine_details": [
+            {
+                "area": "镜像与依赖",
+                "detail": "官方 CUDA/ROCm/XPU/CPU 镜像统一从 Python 3.12 升级至 3.14。",
+            }
         ],
         "breaking_changes": [
             "官方 Docker 镜像默认 Python 版本从 3.12 升级至 3.14。"
+        ],
+        "upgrade_checklist": [
+            "确认自定义依赖包支持 Python 3.14 与 CUDA 13.2。"
         ],
         "notable_fixes": [
             "修复大规模 EP 通信下的 KV Cache 释放竞态问题。"
@@ -121,8 +140,11 @@ def test_gemini_native_request_and_thought_filtering() -> None:
     assert summary is not None
     assert summary.model_used == "gemini-helium"
     assert summary.upgrade_advice == "建议重点关注"
-    assert len(summary.optimizations) == 1
-    assert len(summary.breaking_changes) == 1
+    assert len(summary.card_highlights) == 3
+    assert len(summary.perf_table) == 1
+    assert len(summary.feature_table) == 1
+    assert len(summary.engine_details) == 1
+    assert len(summary.upgrade_checklist) == 1
     assert captured["url"] == (
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent"
     )
@@ -202,7 +224,6 @@ def test_summarizer_retries_503_and_fails_open_on_401() -> None:
     assert attempts["count"] == 2
     assert sleeps == [2.0]
 
-    # Permanent 401 returns None (fail-open) without raising
     err_summarizer = ReleaseSummarizer(
         cfg,
         client=httpx.Client(
@@ -211,7 +232,6 @@ def test_summarizer_retries_503_and_fails_open_on_401() -> None:
     )
     assert err_summarizer.summarize(_sample_repo(), _sample_release()) is None
 
-    # Disabled or missing key returns None immediately
     assert ReleaseSummarizer(LLMConfig(enabled=False, api_key="k")).summarize(
         _sample_repo(), _sample_release()
     ) is None
@@ -220,6 +240,25 @@ def test_summarizer_retries_503_and_fails_open_on_401() -> None:
     ) is None
 
 
-def test_parse_summary_json_handles_invalid_inputs() -> None:
+def test_parse_summary_json_legacy_fallback_and_invalid() -> None:
     assert parse_summary_json("not json at all", model_used="m") is None
     assert parse_summary_json('{"tldr": ""}', model_used="m") is None
+
+    legacy = parse_summary_json(
+        json.dumps(
+            {
+                "tldr": "性能与稳定性优化。",
+                "upgrade_advice": "按需升级",
+                "upgrade_reason": "无破坏性变更。",
+                "optimizations": [{"area": "算子", "detail": "加速 FP8 Decode"}],
+                "new_features": [],
+                "breaking_changes": [],
+                "notable_fixes": [],
+            },
+            ensure_ascii=False,
+        ),
+        model_used="legacy-model",
+    )
+    assert legacy is not None
+    assert len(legacy.engine_details) == 1
+    assert len(legacy.card_highlights) == 1

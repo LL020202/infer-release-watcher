@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ VALID_HEADER_COLORS = frozenset(
 
 VALID_LLM_API_FORMATS = frozenset({"auto", "gemini", "openai"})
 VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+_SLUG_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class RepoConfig:
     header_color: str = "blue"
     include_prerelease: bool = True
     domain_context: str = ""
+    slug: str = ""
 
     @property
     def owner(self) -> str:
@@ -76,6 +79,12 @@ class RepoConfig:
     @property
     def name(self) -> str:
         return self.repo.split("/", 1)[1]
+
+    @property
+    def effective_slug(self) -> str:
+        raw = (self.slug or self.name).strip().lower()
+        cleaned = _SLUG_SAFE_RE.sub("-", raw).strip("-")
+        return cleaned or "repo"
 
 
 @dataclass(frozen=True)
@@ -108,6 +117,17 @@ class LLMConfig:
 
 
 @dataclass(frozen=True)
+class ReportConfig:
+    """Configuration for Markdown report archiving and GitHub Pages linking."""
+
+    enabled: bool = True
+    output_dir: Path = Path("docs")
+    base_url: str | None = None
+    fallback_repo: str | None = None
+    branch: str = "main"
+
+
+@dataclass(frozen=True)
 class SummaryItem:
     """Single categorized bullet item inside an AI release summary."""
 
@@ -116,15 +136,36 @@ class SummaryItem:
 
 
 @dataclass(frozen=True)
+class PerfRow:
+    """Single row in the hardware/kernel performance optimization table."""
+
+    platform: str
+    optimization: str
+    impact: str
+
+
+@dataclass(frozen=True)
+class FeatureRow:
+    """Single row in the new models and capabilities table."""
+
+    category: str
+    item: str
+    highlight: str
+
+
+@dataclass(frozen=True)
 class ReleaseSummary:
-    """Structured AI summary of a GitHub Release."""
+    """Structured AI summary of a GitHub Release for both Feishu card and Markdown report."""
 
     tldr: str
     upgrade_advice: str
     upgrade_reason: str
-    optimizations: tuple[SummaryItem, ...] = ()
-    new_features: tuple[SummaryItem, ...] = ()
+    card_highlights: tuple[str, ...] = ()
+    perf_table: tuple[PerfRow, ...] = ()
+    feature_table: tuple[FeatureRow, ...] = ()
+    engine_details: tuple[SummaryItem, ...] = ()
     breaking_changes: tuple[str, ...] = ()
+    upgrade_checklist: tuple[str, ...] = ()
     notable_fixes: tuple[str, ...] = ()
     model_used: str = ""
 
@@ -140,6 +181,7 @@ class AppConfig:
     card: CardConfig
     repos: tuple[RepoConfig, ...]
     llm: LLMConfig = field(default_factory=LLMConfig)
+    report: ReportConfig = field(default_factory=ReportConfig)
     feishu_webhook_url: str | None = None
     feishu_webhook_secret: str | None = None
     github_token: str | None = None

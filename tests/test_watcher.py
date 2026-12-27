@@ -9,10 +9,20 @@ import httpx
 
 from infer_release_watcher.feishu_client import FeishuClient
 from infer_release_watcher.github_client import GitHubClient
-from infer_release_watcher.models import AppConfig, CardConfig, LLMConfig, RepoConfig
+from infer_release_watcher.models import (
+    AppConfig,
+    CardConfig,
+    LLMConfig,
+    RepoConfig,
+    ReportConfig,
+)
+from infer_release_watcher.report_generator import ReportGenerator
 from infer_release_watcher.state import StateStore
 from infer_release_watcher.summarizer import ReleaseSummarizer
-from infer_release_watcher.watcher import ReleaseWatcher
+from infer_release_watcher.watcher import (
+    ReleaseWatcher,
+    send_deferred_summaries,
+)
 
 
 def _release_json(
@@ -261,9 +271,14 @@ def test_two_card_delivery_with_ai_summary_and_compare_enrichment(tmp_path: Path
             "tldr": "解码速度优化与 V1 引擎改进。",
             "upgrade_advice": "按需升级",
             "upgrade_reason": "无破坏性变更。",
-            "optimizations": [{"area": "引擎", "detail": "加速 decode 路径。"}],
-            "new_features": [],
+            "card_highlights": ["优化 V1 引擎 Decode 路径性能"],
+            "perf_table": [
+                {"platform": "CUDA", "optimization": "加速 decode 路径", "impact": "降低延迟"}
+            ],
+            "feature_table": [],
+            "engine_details": [{"area": "引擎", "detail": "加速 decode 路径。"}],
             "breaking_changes": [],
+            "upgrade_checklist": [],
             "notable_fixes": [],
         }
         return httpx.Response(
@@ -320,7 +335,123 @@ def test_two_card_delivery_with_ai_summary_and_compare_enrichment(tmp_path: Path
     assert compare_called["value"] is True
     assert len(sent_cards) == 2
     assert "🚀 新版本发布" in sent_cards[0]["card"]["header"]["title"]["content"]
-    assert "🤖 AI 深度解读" in sent_cards[1]["card"]["header"]["title"]["content"]
+    assert "🤖 AI 精华速览" in sent_cards[1]["card"]["header"]["title"]["content"]
+
+
+def test_deferred_two_stage_report_and_pages_probe(tmp_path: Path) -> None:
+    import json
+
+    sent_cards: list[dict[str, Any]] = []
+    probe_attempts = {"count": 0}
+
+    def gh_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                _release_json(2, "v0.35.0", published_at="2026-12-10T12:00:00Z"),
+                _release_json(1, "v0.34.0", published_at="2026-12-10T10:00:00Z"),
+            ],
+            headers={"ETag": 'W/"v2"'},
+        )
+
+    def feishu_handler(request: httpx.Request) -> httpx.Response:
+        sent_cards.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"code": 0, "msg": "success"})
+
+    def llm_handler(_request: httpx.Request) -> httpx.Response:
+        summary_json = {
+            "tldr": "v0.35.0 性能优化。",
+            "upgrade_advice": "按需升级",
+            "upgrade_reason": "无破坏性变更。",
+            "card_highlights": ["优化 FP8 Decode 性能"],
+            "perf_table": [],
+            "feature_table": [],
+            "engine_details": [],
+            "breaking_changes": [],
+            "upgrade_checklist": [],
+            "notable_fixes": [],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps(summary_json, ensure_ascii=False)}]}}
+                ]
+            },
+        )
+
+    def probe_handler(_request: httpx.Request) -> httpx.Response:
+        probe_attempts["count"] += 1
+        if probe_attempts["count"] == 1:
+            return httpx.Response(404)
+        return httpx.Response(200, text="# Report")
+
+    repo_cfg = RepoConfig(repo="vllm-project/vllm", display_name="vLLM", slug="vllm")
+    llm_cfg = LLMConfig(enabled=True, api_key="k", model="gemini-helium")
+    report_cfg = ReportConfig(
+        enabled=True,
+        output_dir=tmp_path / "docs",
+        base_url="https://LL020202.github.io/infer-release-watcher/#/reports",
+    )
+    cfg = AppConfig(
+        poll_interval_seconds=60,
+        request_timeout_seconds=10.0,
+        timezone="Asia/Shanghai",
+        state_file=tmp_path / "state.json",
+        card=CardConfig(),
+        repos=(repo_cfg,),
+        llm=llm_cfg,
+        report=report_cfg,
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+    )
+    feishu = FeishuClient(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        client=httpx.Client(transport=httpx.MockTransport(feishu_handler)),
+    )
+    defer_file = tmp_path / "pending_summaries.json"
+    watcher = ReleaseWatcher(
+        cfg,
+        GitHubClient(client=httpx.Client(transport=httpx.MockTransport(gh_handler))),
+        feishu,
+        StateStore(cfg.state_file),
+        summarizer=ReleaseSummarizer(
+            llm_cfg,
+            client=httpx.Client(transport=httpx.MockTransport(llm_handler)),
+        ),
+        report_generator=ReportGenerator(report_cfg, cfg.repos),
+        defer_summary_file=defer_file,
+        notification_gap_seconds=0.0,
+    )
+
+    # Stage 1: sends ONLY card 1, writes Markdown report + pending_summaries.json
+    watcher.test_notify(repo_cfg, dry_run=False)
+    assert len(sent_cards) == 1
+    assert "🚀 新版本发布" in sent_cards[0]["card"]["header"]["title"]["content"]
+    assert (tmp_path / "docs" / "reports" / "vllm" / "v0.35.0.md").is_file()
+    assert (tmp_path / "docs" / "README.md").is_file()
+    assert (tmp_path / "docs" / "_sidebar.md").is_file()
+    assert defer_file.is_file()
+
+    # Stage 2: probes Pages (404 -> 200) and sends card 2 with report link
+    delivered = send_deferred_summaries(
+        defer_file,
+        feishu,
+        wait_pages_seconds=30.0,
+        poll_interval_seconds=0.0,
+        notification_gap_seconds=0.0,
+        probe_client=httpx.Client(transport=httpx.MockTransport(probe_handler)),
+        sleep_fn=lambda _s: None,
+    )
+    assert delivered == 1
+    assert probe_attempts["count"] == 2
+    assert len(sent_cards) == 2
+    assert "🤖 AI 精华速览" in sent_cards[1]["card"]["header"]["title"]["content"]
+    action = next(el for el in sent_cards[1]["card"]["elements"] if el["tag"] == "action")
+    assert action["actions"][0]["text"]["content"] == "📖 查看完整深度解读报告"
+    assert (
+        action["actions"][0]["url"]
+        == "https://LL020202.github.io/infer-release-watcher/#/reports/vllm/v0.35.0"
+    )
 
 
 def test_ai_summary_failure_still_delivers_original_card(tmp_path: Path) -> None:

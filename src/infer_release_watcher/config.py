@@ -20,6 +20,7 @@ from .models import (
     CardConfig,
     LLMConfig,
     RepoConfig,
+    ReportConfig,
 )
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -142,6 +143,66 @@ def _load_llm_config(raw: dict[str, Any], env_map: Mapping[str, str]) -> LLMConf
     )
 
 
+def _load_report_config(raw: dict[str, Any], env_map: Mapping[str, str]) -> ReportConfig:
+    report_raw = raw.get("report") or {}
+    if not isinstance(report_raw, dict):
+        raise ConfigError("Field 'report' must be a YAML mapping.")
+
+    enabled_env = _clean_env(env_map, "REPORT_ENABLED")
+    if enabled_env is not None:
+        enabled = _parse_env_bool(enabled_env, "REPORT_ENABLED")
+    else:
+        enabled = _require_bool(report_raw.get("enabled", True), "report.enabled")
+
+    output_dir_raw = (
+        _clean_env(env_map, "REPORT_OUTPUT_DIR")
+        or str(report_raw.get("output_dir") or "docs").strip()
+    )
+    if not output_dir_raw:
+        raise ConfigError("Field 'report.output_dir' must be non-empty.")
+
+    base_url = _clean_env(env_map, "REPORT_BASE_URL")
+    if base_url is None:
+        raw_base = report_raw.get("base_url")
+        if isinstance(raw_base, str) and raw_base.strip():
+            base_url = raw_base.strip()
+    if base_url is not None:
+        if not base_url.startswith(("https://", "http://")):
+            raise ConfigError(
+                "REPORT_BASE_URL (report.base_url) must start with 'https://' or 'http://'."
+            )
+        base_url = base_url.rstrip("/")
+
+    fallback_repo = (
+        _clean_env(env_map, "REPORT_FALLBACK_REPO")
+        or _clean_env(env_map, "GITHUB_REPOSITORY")
+        or (
+            str(report_raw.get("fallback_repo")).strip()
+            if report_raw.get("fallback_repo")
+            else None
+        )
+    )
+    if fallback_repo is not None and not REPO_PATTERN.match(fallback_repo):
+        raise ConfigError(
+            f"report.fallback_repo '{fallback_repo}' is invalid; expected 'owner/repo'."
+        )
+
+    branch = (
+        _clean_env(env_map, "REPORT_BRANCH")
+        or str(report_raw.get("branch") or "main").strip()
+    )
+    if not branch:
+        raise ConfigError("Field 'report.branch' must be non-empty.")
+
+    return ReportConfig(
+        enabled=enabled,
+        output_dir=Path(output_dir_raw),
+        base_url=base_url,
+        fallback_repo=fallback_repo,
+        branch=branch,
+    )
+
+
 def load_config(
     config_path: Path | str,
     *,
@@ -253,6 +314,7 @@ def load_config(
             f"repos[{idx}].include_prerelease",
         )
         domain_context = str(entry.get("domain_context") or "").strip()
+        slug = str(entry.get("slug") or "").strip()
         repo_configs.append(
             RepoConfig(
                 repo=repo_name,
@@ -260,10 +322,12 @@ def load_config(
                 header_color=header_color,
                 include_prerelease=include_prerelease,
                 domain_context=domain_context,
+                slug=slug,
             )
         )
 
     llm_config = _load_llm_config(raw, env_map)
+    report_config = _load_report_config(raw, env_map)
 
     webhook_url = _clean_env(env_map, "FEISHU_WEBHOOK_URL")
     if webhook_url is not None and not webhook_url.startswith(("https://", "http://")):
@@ -277,6 +341,7 @@ def load_config(
         card=card,
         repos=tuple(repo_configs),
         llm=llm_config,
+        report=report_config,
         feishu_webhook_url=webhook_url,
         feishu_webhook_secret=_clean_env(env_map, "FEISHU_WEBHOOK_SECRET"),
         github_token=_clean_env(env_map, "GITHUB_TOKEN"),

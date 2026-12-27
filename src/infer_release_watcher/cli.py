@@ -16,9 +16,10 @@ from .config import REPO_PATTERN, ConfigError, load_config
 from .feishu_client import FeishuClient
 from .github_client import GitHubClient
 from .models import AppConfig, RepoConfig
+from .report_generator import ReportGenerator
 from .state import StateStore
 from .summarizer import ReleaseSummarizer
-from .watcher import ReleaseWatcher
+from .watcher import ReleaseWatcher, send_deferred_summaries
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable AI summary card for this run regardless of LLM_SUMMARY_ENABLED.",
     )
+    run_parser.add_argument(
+        "--defer-summary-file",
+        default=None,
+        help="Write AI summary card(s) to this JSON file instead of sending immediately.",
+    )
 
     # init
     init_parser = subparsers.add_parser(
@@ -124,6 +130,28 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip AI summary card for this test run.",
     )
+    test_parser.add_argument(
+        "--defer-summary-file",
+        default=None,
+        help="Write AI summary card(s) to this JSON file instead of sending immediately.",
+    )
+
+    # send-deferred
+    deferred_parser = subparsers.add_parser(
+        "send-deferred",
+        help="Deliver deferred AI summary cards after docs/ is pushed and Pages is ready.",
+    )
+    deferred_parser.add_argument(
+        "--file",
+        required=True,
+        help="Path to the pending summaries JSON file produced by --defer-summary-file.",
+    )
+    deferred_parser.add_argument(
+        "--wait-pages-seconds",
+        type=float,
+        default=60.0,
+        help="Max seconds to wait for each GitHub Pages .md probe URL (default: 60, 0 to skip).",
+    )
 
     return parser
 
@@ -131,7 +159,11 @@ def _build_parser() -> argparse.ArgumentParser:
 def _resolve_repo_config(config: AppConfig, target: str) -> RepoConfig:
     lowered = target.strip().lower()
     for repo_cfg in config.repos:
-        if repo_cfg.repo.lower() == lowered or repo_cfg.display_name.lower() == lowered:
+        if (
+            repo_cfg.repo.lower() == lowered
+            or repo_cfg.display_name.lower() == lowered
+            or repo_cfg.effective_slug == lowered
+        ):
             return repo_cfg
 
     if REPO_PATTERN.match(target.strip()):
@@ -147,6 +179,7 @@ def _create_watcher(
     *,
     require_feishu: bool,
     enable_llm: bool = True,
+    defer_summary_file: Path | None = None,
 ) -> tuple[ReleaseWatcher, GitHubClient, FeishuClient | None, ReleaseSummarizer | None]:
     if require_feishu and not config.feishu_webhook_url:
         raise ConfigError(
@@ -176,6 +209,14 @@ def _create_watcher(
         else:
             summarizer = ReleaseSummarizer(config.llm)
 
+    report_generator: ReportGenerator | None = None
+    if config.report.enabled:
+        report_generator = ReportGenerator(
+            config.report,
+            config.repos,
+            timezone_name=config.timezone,
+        )
+
     state_store = StateStore(config.state_file)
     watcher = ReleaseWatcher(
         config,
@@ -183,6 +224,8 @@ def _create_watcher(
         feishu_client,
         state_store,
         summarizer=summarizer,
+        report_generator=report_generator,
+        defer_summary_file=defer_summary_file,
     )
     return watcher, github_client, feishu_client, summarizer
 
@@ -203,6 +246,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
         return 2
+
+    if command == "send-deferred":
+        if not config.feishu_webhook_url:
+            logger.error("FEISHU_WEBHOOK_URL environment variable is required.")
+            return 2
+        feishu = FeishuClient(
+            webhook_url=config.feishu_webhook_url,
+            secret=config.feishu_webhook_secret,
+            timeout=config.request_timeout_seconds,
+        )
+        try:
+            pending_path = Path(args.file)
+            sent = send_deferred_summaries(
+                pending_path,
+                feishu,
+                wait_pages_seconds=args.wait_pages_seconds,
+            )
+            print(f"[SENT] {sent} deferred AI summary card(s).")
+            return 0
+        finally:
+            feishu.close()
 
     if command == "init":
         watcher, gh, fs, llm = _create_watcher(
@@ -226,6 +290,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if llm:
                 llm.close()
 
+    defer_path = (
+        Path(args.defer_summary_file)
+        if getattr(args, "defer_summary_file", None)
+        else None
+    )
+
     if command == "test-notify":
         try:
             targets = (
@@ -237,6 +307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config,
                 require_feishu=not args.dry_run,
                 enable_llm=not args.no_llm,
+                defer_summary_file=defer_path,
             )
         except ConfigError as exc:
             logger.error("%s", exc)
@@ -259,11 +330,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print(f"=== {repo_cfg.repo} ({release.tag_name}) [{label}] ===")
                         print(json.dumps(payload, indent=2, ensure_ascii=False))
                 else:
-                    card_desc = (
-                        "2 cards: original + AI summary"
-                        if len(cards) > 1
-                        else "1 card: original"
-                    )
+                    if defer_path is not None and len(cards) > 1:
+                        card_desc = "original sent; AI summary deferred"
+                    elif len(cards) > 1:
+                        card_desc = "2 cards: original + AI summary"
+                    else:
+                        card_desc = "1 card: original"
                     print(
                         f"[SENT] {repo_cfg.repo} {release.tag_name} "
                         f"(prerelease={release.prerelease}, {card_desc})"
@@ -285,6 +357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config,
             require_feishu=not dry_run,
             enable_llm=not no_llm,
+            defer_summary_file=defer_path,
         )
     except ConfigError as exc:
         logger.error("%s", exc)
