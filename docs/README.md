@@ -1,10 +1,12 @@
 # 推理框架发版深度解读中心
 
-自动追踪主流开源大模型推理框架（**vLLM**、**SGLang**、**NVIDIA Dynamo**）的 GitHub Release 版本发布，由 **Gemini Helium** 自动生成架构级中文深度解读报告并归档沉淀。
+自动追踪主流开源大模型推理框架（**vLLM**、**SGLang**、**NVIDIA Dynamo**）的 GitHub Release 版本发布，由 **Gemini Helium** 自动生成架构级中文深度解读并归档沉淀。
 
 > [!TIP]
 > 点击左侧导航栏可按框架浏览历史版本深度报告；顶部搜索框支持跨版本关键词全文检索（如 `Blackwell`、`FP8`、`FlashInfer`、`NIXL`）。
 
 ## 📋 最新发布解读总览
 
-*暂无归档报告，等待下一次新版本发布或手动触发 `test_repo` 生成。*
+| 发布时间 | 框架 | 版本 | 升级建议 | 核心速览 | 深度报告 |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-25 18:21 | **vLLM** | `v0.36.0` | 🔴 建议重点关注 | 新增 Qwen4 MoE/Ergo 等模型，落地 FA4 FP8-KV 与 Humming WNA16 提速，升级 ROCm 10.1 栈。 | [📖 阅读](reports/vllm/v0.36.0.md) |
