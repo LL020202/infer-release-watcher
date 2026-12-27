@@ -1,4 +1,4 @@
-"""Markdown sanitization and Feishu Interactive Card builder."""
+"""Markdown sanitization and unified Feishu Interactive Card builder."""
 
 from __future__ import annotations
 
@@ -100,6 +100,24 @@ def build_compare_url(repo: str, prev_tag: str, current_tag: str) -> str:
     )
 
 
+def _format_upgrade_advice(advice: str, reason: str) -> str:
+    color_map = {
+        "建议重点关注": "red",
+        "按需升级": "blue",
+        "例行修复": "green",
+    }
+    color = color_map.get(advice, "blue")
+    badge = f"<font color='{color}'>**{advice}**</font>"
+    return f"**📌 升级建议**：{badge} — {reason}" if reason else f"**📌 升级建议**：{badge}"
+
+
+def _clip_bullet(text: str, max_chars: int = 48) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip("，、；;, ") + "…"
+
+
 def build_release_card(
     repo_config: RepoConfig,
     release: Release,
@@ -107,8 +125,17 @@ def build_release_card(
     card_config: CardConfig,
     timezone_name: str = "Asia/Shanghai",
     prev_tag: str | None = None,
+    summary: ReleaseSummary | None = None,
+    report_url: str | None = None,
 ) -> dict[str, Any]:
-    """Build a Feishu Interactive Card payload for a GitHub Release."""
+    """Build a unified Feishu Interactive Card for a GitHub Release.
+
+    Preserves the top metadata fields (repository, tag, publish time, author/type).
+    When `summary` is provided, replaces the raw release-notes body with the concise
+    AI summary (TL;DR, upgrade advice, red breaking-change alerts, and short highlights)
+    and adds the primary button linking to the full archived Markdown report.
+    Falls back to the cleaned raw release notes when `summary` is None.
+    """
     is_prerelease = release.prerelease
     header_color = "orange" if is_prerelease else repo_config.header_color
     badge = "🧪 预发布" if is_prerelease else "🚀 新版本发布"
@@ -118,11 +145,6 @@ def build_release_card(
     header_title = f"{prefix}{badge} | {repo_config.display_name} {release.tag_name}"
 
     formatted_time = format_release_time(release, timezone_name)
-    notes_md = markdown_to_lark_md(
-        release.body,
-        max_chars=card_config.max_body_chars,
-        max_lines=card_config.max_body_lines,
-    )
 
     meta_fields: list[dict[str, Any]] = [
         {
@@ -136,7 +158,7 @@ def build_release_card(
             "is_short": True,
             "text": {
                 "tag": "lark_md",
-                "content": f"**版本号**\n`{release.tag_name}`",
+                "content": f"**版本号**\n{release.tag_name}",
             },
         },
         {
@@ -170,123 +192,7 @@ def build_release_card(
             }
         )
 
-    elements.extend(
-        [
-            {"tag": "hr"},
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": f"**更新摘要**\n{notes_md}",
-                },
-            },
-            {"tag": "hr"},
-        ]
-    )
-
-    actions: list[dict[str, Any]] = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "查看 Release 详情"},
-            "type": "primary",
-            "url": release.html_url,
-        }
-    ]
-    if prev_tag and prev_tag != release.tag_name:
-        diff_label = f"查看代码对比 ({prev_tag} → {release.tag_name})"
-        actions.append(
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": diff_label},
-                "type": "default",
-                "url": build_compare_url(repo_config.repo, prev_tag, release.tag_name),
-            }
-        )
-
-    elements.append({"tag": "action", "actions": actions})
-    elements.append(
-        {
-            "tag": "note",
-            "elements": [
-                {
-                    "tag": "plain_text",
-                    "content": f"infer-release-watcher · {repo_config.repo}",
-                }
-            ],
-        }
-    )
-
-    return {
-        "config": {
-            "wide_screen_mode": True,
-            "enable_forward": True,
-        },
-        "header": {
-            "title": {
-                "tag": "plain_text",
-                "content": header_title,
-            },
-            "template": header_color,
-        },
-        "elements": elements,
-    }
-
-
-def _format_upgrade_advice(advice: str, reason: str) -> str:
-    color_map = {
-        "建议重点关注": "red",
-        "按需升级": "blue",
-        "例行修复": "green",
-    }
-    color = color_map.get(advice, "blue")
-    badge = f"<font color='{color}'>**{advice}**</font>"
-    return f"**📌 升级建议**：{badge} — {reason}" if reason else f"**📌 升级建议**：{badge}"
-
-
-def _clip_bullet(text: str, max_chars: int = 48) -> str:
-    cleaned = " ".join(text.split())
-    if len(cleaned) <= max_chars:
-        return cleaned
-    return cleaned[: max_chars - 1].rstrip("，、；;, ") + "…"
-
-
-def build_summary_card(
-    repo_config: RepoConfig,
-    release: Release,
-    summary: ReleaseSummary,
-    *,
-    card_config: CardConfig,
-    prev_tag: str | None = None,
-    report_url: str | None = None,
-) -> dict[str, Any]:
-    """Build the slim, 3-second scannable second Feishu Interactive Card."""
-    header_color = "orange" if summary.breaking_changes else "indigo"
-    prefix = f"{card_config.keyword_prefix} " if card_config.keyword_prefix else ""
-    header_title = f"{prefix}🤖 AI 精华速览 | {repo_config.display_name} {release.tag_name}"
-
-    elements: list[dict[str, Any]] = [
-        {
-            "tag": "div",
-            "text": {
-                "tag": "lark_md",
-                "content": f"**💡 核心速览**\n{summary.tldr}",
-            },
-        },
-        {
-            "tag": "div",
-            "text": {
-                "tag": "lark_md",
-                "content": _format_upgrade_advice(summary.upgrade_advice, summary.upgrade_reason),
-            },
-        },
-    ]
-
-    if summary.breaking_changes:
-        shown = summary.breaking_changes[:3]
-        lines = [f"- <font color='red'>{item}</font>" for item in shown]
-        if len(summary.breaking_changes) > 3:
-            extra = len(summary.breaking_changes) - 3
-            lines.append(f"- *其余 {extra} 项破坏性变更请点击下方完整报告查看*")
+    if summary is not None:
         elements.extend(
             [
                 {"tag": "hr"},
@@ -294,15 +200,63 @@ def build_summary_card(
                     "tag": "div",
                     "text": {
                         "tag": "lark_md",
-                        "content": "**⚠️ 破坏性变更预警**\n" + "\n".join(lines),
+                        "content": f"**💡 核心速览**\n{summary.tldr}",
+                    },
+                },
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": _format_upgrade_advice(
+                            summary.upgrade_advice, summary.upgrade_reason
+                        ),
                     },
                 },
             ]
         )
 
-    highlights = summary.card_highlights[:5]
-    if highlights:
-        lines = [f"- {_clip_bullet(item, max_chars=48)}" for item in highlights]
+        if summary.breaking_changes:
+            shown = summary.breaking_changes[:3]
+            lines = [f"- <font color='red'>{item}</font>" for item in shown]
+            if len(summary.breaking_changes) > 3:
+                extra = len(summary.breaking_changes) - 3
+                lines.append(f"- *其余 {extra} 项破坏性变更请点击下方完整报告查看*")
+            elements.extend(
+                [
+                    {"tag": "hr"},
+                    {
+                        "tag": "div",
+                        "text": {
+                            "tag": "lark_md",
+                            "content": "**⚠️ 破坏性变更预警**\n" + "\n".join(lines),
+                        },
+                    },
+                ]
+            )
+
+        highlights = summary.card_highlights[:5]
+        if highlights:
+            lines = [f"- {_clip_bullet(item, max_chars=48)}" for item in highlights]
+            elements.extend(
+                [
+                    {"tag": "hr"},
+                    {
+                        "tag": "div",
+                        "text": {
+                            "tag": "lark_md",
+                            "content": "**✨ 核心看点**\n" + "\n".join(lines),
+                        },
+                    },
+                ]
+            )
+
+        elements.append({"tag": "hr"})
+    else:
+        notes_md = markdown_to_lark_md(
+            release.body,
+            max_chars=card_config.max_body_chars,
+            max_lines=card_config.max_body_lines,
+        )
         elements.extend(
             [
                 {"tag": "hr"},
@@ -310,13 +264,12 @@ def build_summary_card(
                     "tag": "div",
                     "text": {
                         "tag": "lark_md",
-                        "content": "**✨ 核心看点**\n" + "\n".join(lines),
+                        "content": f"**更新摘要**\n{notes_md}",
                     },
                 },
+                {"tag": "hr"},
             ]
         )
-
-    elements.append({"tag": "hr"})
 
     actions: list[dict[str, Any]] = []
     if report_url:
@@ -331,7 +284,7 @@ def build_summary_card(
     actions.append(
         {
             "tag": "button",
-            "text": {"tag": "plain_text", "content": "查看 Release 原文"},
+            "text": {"tag": "plain_text", "content": "查看 Release 详情"},
             "type": "default" if report_url else "primary",
             "url": release.html_url,
         }
@@ -348,21 +301,21 @@ def build_summary_card(
         )
 
     elements.append({"tag": "action", "actions": actions})
-    model_label = summary.model_used or "LLM"
+
+    if summary is not None:
+        model_label = summary.model_used or "LLM"
+        note_text = (
+            f"AI 精华速览由 {model_label} 生成 · 完整表格与架构明细请见深度报告"
+            if report_url
+            else f"AI 精华速览由 {model_label} 生成 · infer-release-watcher · {repo_config.repo}"
+        )
+    else:
+        note_text = f"infer-release-watcher · {repo_config.repo}"
+
     elements.append(
         {
             "tag": "note",
-            "elements": [
-                {
-                    "tag": "plain_text",
-                    "content": (
-                        f"AI 精华速览由 {model_label} 生成 · "
-                        f"完整表格与架构明细请见深度报告"
-                        if report_url
-                        else f"AI 精华速览由 {model_label} 生成 · {repo_config.repo}"
-                    ),
-                }
-            ],
+            "elements": [{"tag": "plain_text", "content": note_text}],
         }
     )
 

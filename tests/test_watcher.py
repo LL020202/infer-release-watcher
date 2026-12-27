@@ -21,7 +21,7 @@ from infer_release_watcher.state import StateStore
 from infer_release_watcher.summarizer import ReleaseSummarizer
 from infer_release_watcher.watcher import (
     ReleaseWatcher,
-    send_deferred_summaries,
+    send_deferred_cards,
 )
 
 
@@ -333,9 +333,15 @@ def test_two_card_delivery_with_ai_summary_and_compare_enrichment(tmp_path: Path
     reports = watcher.check_once()
     assert reports[0].status == "notified"
     assert compare_called["value"] is True
-    assert len(sent_cards) == 2
-    assert "🚀 新版本发布" in sent_cards[0]["card"]["header"]["title"]["content"]
-    assert "🤖 AI 精华速览" in sent_cards[1]["card"]["header"]["title"]["content"]
+    # Unified single merged card: original metadata header + AI summary body
+    assert len(sent_cards) == 1
+    card = sent_cards[0]["card"]
+    assert "🚀 新版本发布" in card["header"]["title"]["content"]
+    body_text = "\n".join(
+        el["text"]["content"] for el in card["elements"] if el.get("tag") == "div" and "text" in el
+    )
+    assert "解码速度优化与 V1 引擎改进" in body_text
+    assert "更新摘要" not in body_text
 
 
 def test_deferred_two_stage_report_and_pages_probe(tmp_path: Path) -> None:
@@ -408,7 +414,7 @@ def test_deferred_two_stage_report_and_pages_probe(tmp_path: Path) -> None:
         "https://open.feishu.cn/open-apis/bot/v2/hook/test",
         client=httpx.Client(transport=httpx.MockTransport(feishu_handler)),
     )
-    defer_file = tmp_path / "pending_summaries.json"
+    defer_file = tmp_path / "pending_cards.json"
     watcher = ReleaseWatcher(
         cfg,
         GitHubClient(client=httpx.Client(transport=httpx.MockTransport(gh_handler))),
@@ -419,21 +425,21 @@ def test_deferred_two_stage_report_and_pages_probe(tmp_path: Path) -> None:
             client=httpx.Client(transport=httpx.MockTransport(llm_handler)),
         ),
         report_generator=ReportGenerator(report_cfg, cfg.repos),
-        defer_summary_file=defer_file,
+        defer_card_file=defer_file,
         notification_gap_seconds=0.0,
     )
 
-    # Stage 1: sends ONLY card 1, writes Markdown report + pending_summaries.json
-    watcher.test_notify(repo_cfg, dry_run=False)
-    assert len(sent_cards) == 1
-    assert "🚀 新版本发布" in sent_cards[0]["card"]["header"]["title"]["content"]
+    # Stage 1: generates Markdown report + queues the SINGLE unified card (0 sent yet)
+    _rel, _card, was_deferred = watcher.test_notify(repo_cfg, dry_run=False)
+    assert was_deferred is True
+    assert len(sent_cards) == 0
     assert (tmp_path / "docs" / "reports" / "vllm" / "v0.35.0.md").is_file()
     assert (tmp_path / "docs" / "README.md").is_file()
     assert (tmp_path / "docs" / "_sidebar.md").is_file()
     assert defer_file.is_file()
 
-    # Stage 2: probes Pages (404 -> 200) and sends card 2 with report link
-    delivered = send_deferred_summaries(
+    # Stage 2: probes Pages (404 -> 200) and sends the SINGLE unified card with report link
+    sent_count, failed_count = send_deferred_cards(
         defer_file,
         feishu,
         wait_pages_seconds=30.0,
@@ -442,11 +448,13 @@ def test_deferred_two_stage_report_and_pages_probe(tmp_path: Path) -> None:
         probe_client=httpx.Client(transport=httpx.MockTransport(probe_handler)),
         sleep_fn=lambda _s: None,
     )
-    assert delivered == 1
+    assert sent_count == 1
+    assert failed_count == 0
     assert probe_attempts["count"] == 2
-    assert len(sent_cards) == 2
-    assert "🤖 AI 精华速览" in sent_cards[1]["card"]["header"]["title"]["content"]
-    action = next(el for el in sent_cards[1]["card"]["elements"] if el["tag"] == "action")
+    assert len(sent_cards) == 1
+    card = sent_cards[0]["card"]
+    assert "🚀 新版本发布 | vLLM v0.35.0" in card["header"]["title"]["content"]
+    action = next(el for el in card["elements"] if el["tag"] == "action")
     assert action["actions"][0]["text"]["content"] == "📖 查看完整深度解读报告"
     assert (
         action["actions"][0]["url"]

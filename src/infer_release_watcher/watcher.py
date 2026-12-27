@@ -17,7 +17,7 @@ import httpx
 
 from .feishu_client import FeishuClient, FeishuWebhookError
 from .filter import select_latest_eligible_release, select_new_releases
-from .formatter import build_release_card, build_summary_card
+from .formatter import build_release_card
 from .github_client import GitHubAPIError, GitHubClient, GitHubRateLimitError
 from .models import AppConfig, Release, RepoConfig, RepoState
 from .report_generator import (
@@ -37,8 +37,8 @@ def _utc_now_iso() -> str:
 
 
 @dataclass(frozen=True)
-class DeferredSummary:
-    """AI summary card queued to be sent after docs/ is committed & Pages is ready."""
+class DeferredCard:
+    """Unified release card queued to be sent after docs/ is pushed & Pages is ready."""
 
     repo: str
     tag: str
@@ -47,8 +47,8 @@ class DeferredSummary:
     probe_url: str | None = None
 
 
-def write_deferred_summaries(path: Path, items: list[DeferredSummary]) -> None:
-    """Persist pending AI summary cards to JSON for stage-2 delivery."""
+def write_deferred_cards(path: Path, items: list[DeferredCard]) -> None:
+    """Persist pending Feishu cards to JSON for stage-2 delivery."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
@@ -66,18 +66,18 @@ def write_deferred_summaries(path: Path, items: list[DeferredSummary]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def load_deferred_summaries(path: Path) -> list[DeferredSummary]:
-    """Load deferred AI summary cards from disk."""
+def load_deferred_cards(path: Path) -> list[DeferredCard]:
+    """Load deferred Feishu cards from disk."""
     if not path.is_file():
         return []
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw_items = raw.get("items", []) if isinstance(raw, dict) else []
-    result: list[DeferredSummary] = []
+    result: list[DeferredCard] = []
     for entry in raw_items:
         if not isinstance(entry, dict) or not isinstance(entry.get("card"), dict):
             continue
         result.append(
-            DeferredSummary(
+            DeferredCard(
                 repo=str(entry.get("repo") or ""),
                 tag=str(entry.get("tag") or ""),
                 card=entry["card"],
@@ -147,7 +147,7 @@ def wait_for_probe_url(
             http_client.close()
 
 
-def send_deferred_summaries(
+def send_deferred_cards(
     path: Path,
     feishu_client: FeishuClient,
     *,
@@ -156,14 +156,18 @@ def send_deferred_summaries(
     notification_gap_seconds: float = 1.0,
     probe_client: httpx.Client | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> int:
-    """Deliver deferred AI summary cards after optional GitHub Pages readiness probing."""
-    items = load_deferred_summaries(path)
+) -> tuple[int, int]:
+    """Deliver deferred cards after optional GitHub Pages readiness probing.
+
+    Returns `(sent_count, failed_count)`.
+    """
+    items = load_deferred_cards(path)
     if not items:
-        logger.info("No deferred AI summary cards found in %s.", path)
-        return 0
+        logger.info("No deferred cards found in %s.", path)
+        return (0, 0)
 
     sent = 0
+    failed = 0
     for idx, item in enumerate(items):
         if item.probe_url and wait_pages_seconds > 0:
             wait_for_probe_url(
@@ -178,14 +182,15 @@ def send_deferred_summaries(
             feishu_client.send_card(item.card)
             sent += 1
             logger.info(
-                "Delivered deferred AI summary card for %s %s (report_url=%s).",
+                "Delivered deferred Feishu card for %s %s (report_url=%s).",
                 item.repo,
                 item.tag,
                 item.report_url or "none",
             )
         except FeishuWebhookError as exc:
+            failed += 1
             logger.error(
-                "Failed to deliver deferred AI summary card for %s %s: %s",
+                "Failed to deliver deferred Feishu card for %s %s: %s",
                 item.repo,
                 item.tag,
                 exc,
@@ -194,7 +199,7 @@ def send_deferred_summaries(
         if idx + 1 < len(items) and notification_gap_seconds > 0:
             sleep_fn(notification_gap_seconds)
 
-    return sent
+    return (sent, failed)
 
 
 @dataclass
@@ -210,7 +215,7 @@ class RepoCheckReport:
 
 
 class ReleaseWatcher:
-    """Coordinates GitHub release polling, reports, AI summary, and Feishu delivery."""
+    """Coordinates GitHub release polling, AI summary, reports, and single-card Feishu delivery."""
 
     def __init__(
         self,
@@ -221,7 +226,7 @@ class ReleaseWatcher:
         *,
         summarizer: ReleaseSummarizer | None = None,
         report_generator: ReportGenerator | None = None,
-        defer_summary_file: Path | None = None,
+        defer_card_file: Path | None = None,
         notification_gap_seconds: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -231,7 +236,7 @@ class ReleaseWatcher:
         self.state_store = state_store
         self.summarizer = summarizer
         self.report_generator = report_generator
-        self.defer_summary_file = defer_summary_file
+        self.defer_card_file = defer_card_file
         self._notification_gap_seconds = notification_gap_seconds
         self._sleep = sleep_fn
 
@@ -239,7 +244,7 @@ class ReleaseWatcher:
         """Run a single check cycle across all configured repositories."""
         state = self.state_store.load()
         reports: list[RepoCheckReport] = []
-        deferred_queue: list[DeferredSummary] = []
+        deferred_queue: list[DeferredCard] = []
 
         for repo_config in self.config.repos:
             report = self._check_repo(
@@ -250,8 +255,8 @@ class ReleaseWatcher:
             )
             reports.append(report)
 
-        if not dry_run and self.defer_summary_file is not None and deferred_queue:
-            write_deferred_summaries(self.defer_summary_file, deferred_queue)
+        if not dry_run and self.defer_card_file is not None and deferred_queue:
+            write_deferred_cards(self.defer_card_file, deferred_queue)
 
         return reports
 
@@ -291,8 +296,11 @@ class ReleaseWatcher:
         repo_config: RepoConfig,
         *,
         dry_run: bool = False,
-    ) -> tuple[Release, list[dict[str, Any]]]:
-        """Fetch the latest eligible release for a repo and send (or defer/return) test card(s)."""
+    ) -> tuple[Release, dict[str, Any], bool]:
+        """Fetch the latest eligible release and send (or defer/return) a single unified card.
+
+        Returns `(release, card, was_deferred)`.
+        """
         result = self.github_client.fetch_releases(repo_config.repo, etag=None)
         eligible = select_latest_eligible_release(result.releases, repo_config)
         if not eligible:
@@ -304,50 +312,28 @@ class ReleaseWatcher:
         latest = eligible[0]
         prev_tag = eligible[1].tag_name if len(eligible) > 1 else None
 
-        original_card = build_release_card(
-            repo_config,
-            latest,
-            card_config=self.config.card,
-            timezone_name=self.config.timezone,
-            prev_tag=prev_tag,
-        )
-        cards: list[dict[str, Any]] = [original_card]
-
-        if not dry_run:
-            if self.feishu_client is None:
-                raise RuntimeError(
-                    "FEISHU_WEBHOOK_URL is not configured; cannot send notification."
-                )
-            self.feishu_client.send_card(original_card)
-
-        deferred = self._build_ai_summary_and_report(
+        built = self._prepare_card_and_report(
             repo_config,
             latest,
             prev_tag=prev_tag,
             dry_run=dry_run,
         )
-        if deferred is not None:
-            cards.append(deferred.card)
-            if not dry_run:
-                if self.defer_summary_file is not None:
-                    existing = load_deferred_summaries(self.defer_summary_file)
-                    existing.append(deferred)
-                    write_deferred_summaries(self.defer_summary_file, existing)
-                else:
-                    assert self.feishu_client is not None
-                    if self._notification_gap_seconds > 0:
-                        self._sleep(self._notification_gap_seconds)
-                    try:
-                        self.feishu_client.send_card(deferred.card)
-                    except FeishuWebhookError as exc:
-                        logger.error(
-                            "Original test card sent, but AI summary card failed for %s %s: %s",
-                            repo_config.repo,
-                            latest.tag_name,
-                            exc,
-                        )
 
-        return latest, cards
+        if dry_run:
+            return latest, built.card, False
+
+        if self.defer_card_file is not None and built.report_url is not None:
+            existing = load_deferred_cards(self.defer_card_file)
+            existing.append(built)
+            write_deferred_cards(self.defer_card_file, existing)
+            return latest, built.card, True
+
+        if self.feishu_client is None:
+            raise RuntimeError(
+                "FEISHU_WEBHOOK_URL is not configured; cannot send notification."
+            )
+        self.feishu_client.send_card(built.card)
+        return latest, built.card, False
 
     def run_forever(
         self,
@@ -390,39 +376,36 @@ class ReleaseWatcher:
 
         logger.info("Release watcher daemon stopped cleanly.")
 
-    def _build_ai_summary_and_report(
+    def _prepare_card_and_report(
         self,
         repo_config: RepoConfig,
         release: Release,
         *,
         prev_tag: str | None,
         dry_run: bool,
-    ) -> DeferredSummary | None:
-        if self.summarizer is None or not self.config.llm.enabled:
-            return None
-
-        compare_context: str | None = None
-        body_len = len((release.body or "").strip())
-        threshold = self.config.llm.compare_enrich_threshold_chars
-        if prev_tag and threshold > 0 and body_len < threshold:
-            compare_context = self.github_client.fetch_compare_context(
-                repo_config.repo,
-                prev_tag,
-                release.tag_name,
+    ) -> DeferredCard:
+        """Generate optional AI summary & Markdown report, then build the single unified card."""
+        summary = None
+        if self.summarizer is not None and self.config.llm.enabled:
+            compare_context: str | None = None
+            body_len = len((release.body or "").strip())
+            threshold = self.config.llm.compare_enrich_threshold_chars
+            if prev_tag and threshold > 0 and body_len < threshold:
+                compare_context = self.github_client.fetch_compare_context(
+                    repo_config.repo,
+                    prev_tag,
+                    release.tag_name,
+                )
+            summary = self.summarizer.summarize(
+                repo_config,
+                release,
+                prev_tag=prev_tag,
+                compare_context=compare_context,
             )
-
-        summary = self.summarizer.summarize(
-            repo_config,
-            release,
-            prev_tag=prev_tag,
-            compare_context=compare_context,
-        )
-        if summary is None:
-            return None
 
         report_url: str | None = None
         probe_url: str | None = None
-        if self.config.report.enabled:
+        if summary is not None and self.config.report.enabled:
             slug = repo_config.effective_slug
             safe_tag = sanitize_tag_filename(release.tag_name)
             if dry_run or self.report_generator is None:
@@ -452,15 +435,16 @@ class ReleaseWatcher:
                         exc,
                     )
 
-        card = build_summary_card(
+        card = build_release_card(
             repo_config,
             release,
-            summary,
             card_config=self.config.card,
+            timezone_name=self.config.timezone,
             prev_tag=prev_tag,
+            summary=summary,
             report_url=report_url,
         )
-        return DeferredSummary(
+        return DeferredCard(
             repo=repo_config.repo,
             tag=release.tag_name,
             card=card,
@@ -511,7 +495,7 @@ class ReleaseWatcher:
         state: Any,
         *,
         dry_run: bool,
-        deferred_queue: list[DeferredSummary],
+        deferred_queue: list[DeferredCard],
     ) -> RepoCheckReport:
         if repo_config.repo not in state.repos:
             if dry_run:
@@ -565,7 +549,7 @@ class ReleaseWatcher:
                 latest_eligible_tag=repo_state.last_tag,
             )
 
-        if not dry_run and self.feishu_client is None:
+        if not dry_run and self.feishu_client is None and self.defer_card_file is None:
             msg = "FEISHU_WEBHOOK_URL is not configured; cannot deliver notifications."
             logger.error("%s: %s", repo_config.repo, msg)
             return RepoCheckReport(repo=repo_config.repo, status="error", error=msg)
@@ -575,12 +559,11 @@ class ReleaseWatcher:
         prev_tag = repo_state.last_tag
 
         for idx, release in enumerate(new_releases):
-            original_card = build_release_card(
+            built = self._prepare_card_and_report(
                 repo_config,
                 release,
-                card_config=self.config.card,
-                timezone_name=self.config.timezone,
                 prev_tag=prev_tag,
+                dry_run=dry_run,
             )
 
             if dry_run:
@@ -591,36 +574,48 @@ class ReleaseWatcher:
                     release.prerelease,
                 )
                 notified_tags.append(release.tag_name)
-                dry_run_cards.append(original_card)
-                deferred = self._build_ai_summary_and_report(
-                    repo_config, release, prev_tag=prev_tag, dry_run=True
-                )
-                if deferred is not None:
-                    dry_run_cards.append(deferred.card)
+                dry_run_cards.append(built.card)
                 prev_tag = release.tag_name
                 continue
 
-            # Step 1: Send the original release card immediately so alerts are never delayed.
-            try:
-                assert self.feishu_client is not None
-                self.feishu_client.send_card(original_card)
-            except FeishuWebhookError as exc:
-                logger.error(
-                    "Failed to send Feishu notification for %s %s: %s "
-                    "(will retry on next cycle without advancing ETag).",
+            if self.defer_card_file is not None and built.report_url is not None:
+                deferred_queue.append(built)
+                logger.info(
+                    "Queued unified card for %s %s (report_url=%s) pending docs push & Pages.",
                     repo_config.repo,
                     release.tag_name,
-                    exc,
+                    built.report_url,
                 )
-                return RepoCheckReport(
-                    repo=repo_config.repo,
-                    status="error",
-                    notified_tags=notified_tags,
-                    latest_eligible_tag=repo_state.last_tag,
-                    error=str(exc),
+            else:
+                if self.feishu_client is None:
+                    msg = "FEISHU_WEBHOOK_URL is not configured; cannot deliver notifications."
+                    logger.error("%s: %s", repo_config.repo, msg)
+                    return RepoCheckReport(repo=repo_config.repo, status="error", error=msg)
+                try:
+                    self.feishu_client.send_card(built.card)
+                except FeishuWebhookError as exc:
+                    logger.error(
+                        "Failed to send Feishu notification for %s %s: %s "
+                        "(will retry on next cycle without advancing ETag).",
+                        repo_config.repo,
+                        release.tag_name,
+                        exc,
+                    )
+                    return RepoCheckReport(
+                        repo=repo_config.repo,
+                        status="error",
+                        notified_tags=notified_tags,
+                        latest_eligible_tag=repo_state.last_tag,
+                        error=str(exc),
+                    )
+                logger.info(
+                    "Notified Feishu for %s %s (id=%d, prerelease=%s).",
+                    repo_config.repo,
+                    release.tag_name,
+                    release.id,
+                    release.prerelease,
                 )
 
-            # Persist immediately after original card succeeds to avoid duplicate alerts.
             self.state_store.record_seen(
                 repo_state,
                 [release.id],
@@ -629,48 +624,16 @@ class ReleaseWatcher:
             repo_state.last_checked_at = _utc_now_iso()
             self.state_store.save(state)
 
-            logger.info(
-                "Notified Feishu (original card) for %s %s (id=%d, prerelease=%s).",
-                repo_config.repo,
-                release.tag_name,
-                release.id,
-                release.prerelease,
-            )
-
-            # Step 2: Generate AI summary + Markdown report; defer or send Card 2 (fail-open).
-            deferred = self._build_ai_summary_and_report(
-                repo_config, release, prev_tag=prev_tag, dry_run=False
-            )
-            if deferred is not None:
-                if self.defer_summary_file is not None:
-                    deferred_queue.append(deferred)
-                else:
-                    if self._notification_gap_seconds > 0:
-                        self._sleep(self._notification_gap_seconds)
-                    try:
-                        self.feishu_client.send_card(deferred.card)
-                        logger.info(
-                            "Notified Feishu (AI summary card) for %s %s (model=%s).",
-                            repo_config.repo,
-                            release.tag_name,
-                            self.config.llm.model,
-                        )
-                    except FeishuWebhookError as exc:
-                        logger.error(
-                            "Failed to send AI summary card for %s %s "
-                            "(original card already sent): %s",
-                            repo_config.repo,
-                            release.tag_name,
-                            exc,
-                        )
-
             notified_tags.append(release.tag_name)
             prev_tag = release.tag_name
 
-            if idx + 1 < len(new_releases) and self._notification_gap_seconds > 0:
+            if (
+                self.defer_card_file is None
+                and idx + 1 < len(new_releases)
+                and self._notification_gap_seconds > 0
+            ):
                 self._sleep(self._notification_gap_seconds)
 
-        # Advance ETag only after every new release in this batch succeeded.
         if not dry_run:
             repo_state.etag = result.etag
             repo_state.last_checked_at = _utc_now_iso()

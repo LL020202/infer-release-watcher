@@ -1,6 +1,6 @@
 # infer-release-watcher
 
-准实时监控开源推理框架 GitHub 仓库的 Release 版本发布，采用**「飞书双卡片（原文速报 + 3 秒 AI 精华卡）+ GitHub 精排 Markdown 报告归档 + 零构建 GitHub Pages 文档站」**一体化方案。
+准实时监控开源推理框架 GitHub 仓库的 Release 版本发布，采用**「单张飞书精华卡片（元信息 + 3 秒 AI 速览）+ GitHub 精排 Markdown 报告归档 + 零构建 GitHub Pages 文档站」**一体化方案。
 
 默认监控仓库：
 - [`vllm-project/vllm`](https://github.com/vllm-project/vllm)（默认推送全部非 Draft Release）
@@ -11,15 +11,12 @@
 
 ## 核心特性
 
-- **双卡片防刷屏 & 3 秒可读**：
-  1. **第一张卡片（原文精选卡片，零延迟秒达）**：保留原始 Release Notes 精选摘要、元信息与 Diff 按钮。
-  2. **第二张卡片（AI 精华卡片）**：由 **`gemini-helium`**（默认 `thinkingLevel: high`）分析完整 Release Notes（正文过短时自动补拉 GitHub Compare Commit 摘要），提炼一句话 TL;DR、升级建议、红色破坏性变更预警与 3~5 条 ≤ 40 字短句看点，主按钮 **「📖 查看完整深度解读报告」**直达文档站。
-- **精排 Markdown 归档 + 零构建 GitHub Pages 文档站**：
-  - 按 `docs/reports/{slug}/{tag}.md` 归档完整深度报告（含元信息表、`[!IMPORTANT]`/`[!WARNING]` 预警框、硬件/算子性能优化表、新模型特性表、引擎/分布式细节、升级检查清单与折叠原文）。
-  - 自动维护 `docs/README.md`（全框架发版总览表）和 `docs/_sidebar.md`（按 vLLM / SGLang / NVIDIA Dynamo 分组的侧边栏目录树）。
-  - `docs/index.html` 采用零构建 Docsify，支持全文检索、右侧文章大纲与 GFM 预警块渲染。
-- **防 404 两阶段发布顺序**：GitHub Actions 先发第一张原文卡片 → 生成并提交推送 `docs/` 到 `main`（`[skip ci]`）→ 轮询探测 GitHub Pages `.md` 文件返回 `HTTP 200`（上限 60 秒）→ 再发带直达按钮的第二张 AI 精华卡片。
-- **Fail-Open 高可靠**：关闭 AI 开关、未填密钥或接口异常时，第一张原文卡片照常发送，绝不漏推。
+- **单张融合飞书卡片（3 秒可读，零刷屏）**：
+  - 顶部保留完整版本元信息（项目仓库、版本号、中文时区发布时间、发布者与版本类型）；
+  - 正文由 **`gemini-helium`**（默认 `thinkingLevel: high`）分析完整 Release Notes（正文过短时自动补拉 GitHub Compare Commit 摘要），直接渲染 **AI 精华速览**（核心速览、升级建议、红色破坏性变更预警、3~5 条 ≤ 40 字短句看点）；
+  - 底部主按钮 **「📖 查看完整深度解读报告」**直达文档站，同时保留「查看 Release 详情」与「查看代码对比 (Diff)」；
+  - **Fail-Open 降级**：关闭 AI 开关、未填密钥或接口异常时，自动回退展示清洗后的原文摘要，绝不漏推。
+- **防 404 两阶段发布顺序**：GitHub Actions 先生成并提交推送 `docs/` 到 `main`（`[skip ci]`）→ 轮询探测 GitHub Pages `.md` 文件返回 `HTTP 200`（上限 60 秒）→ 再发送带直达按钮的飞书卡片并提交 `watcher-state`。
 
 ---
 

@@ -19,7 +19,7 @@ from .models import AppConfig, RepoConfig
 from .report_generator import ReportGenerator
 from .state import StateStore
 from .summarizer import ReleaseSummarizer
-from .watcher import ReleaseWatcher, send_deferred_summaries
+from .watcher import ReleaseWatcher, send_deferred_cards
 
 logger = logging.getLogger(__name__)
 
@@ -86,12 +86,14 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--no-llm",
         action="store_true",
-        help="Disable AI summary card for this run regardless of LLM_SUMMARY_ENABLED.",
+        help="Disable AI summary for this run regardless of LLM_SUMMARY_ENABLED.",
     )
     run_parser.add_argument(
+        "--defer-card-file",
         "--defer-summary-file",
+        dest="defer_card_file",
         default=None,
-        help="Write AI summary card(s) to this JSON file instead of sending immediately.",
+        help="Write card(s) with report links to this JSON file instead of sending immediately.",
     )
 
     # init
@@ -108,12 +110,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # test-notify
     test_parser = subparsers.add_parser(
         "test-notify",
-        help="Send (or preview with --dry-run) Feishu card(s) for the latest release.",
+        help="Send (or preview with --dry-run) a unified Feishu card for the latest release.",
     )
     test_group = test_parser.add_mutually_exclusive_group(required=True)
     test_group.add_argument(
         "--repo",
-        help="Repository to test (owner/repo or configured display_name).",
+        help="Repository to test (owner/repo, slug, or configured display_name).",
     )
     test_group.add_argument(
         "--all",
@@ -123,28 +125,30 @@ def _build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print generated Feishu webhook JSON payload(s) without sending.",
+        help="Print generated Feishu webhook JSON payload without sending.",
     )
     test_parser.add_argument(
         "--no-llm",
         action="store_true",
-        help="Skip AI summary card for this test run.",
+        help="Skip AI summary for this test run.",
     )
     test_parser.add_argument(
+        "--defer-card-file",
         "--defer-summary-file",
+        dest="defer_card_file",
         default=None,
-        help="Write AI summary card(s) to this JSON file instead of sending immediately.",
+        help="Write card(s) with report links to this JSON file instead of sending immediately.",
     )
 
     # send-deferred
     deferred_parser = subparsers.add_parser(
         "send-deferred",
-        help="Deliver deferred AI summary cards after docs/ is pushed and Pages is ready.",
+        help="Deliver deferred unified cards after docs/ is pushed and Pages is ready.",
     )
     deferred_parser.add_argument(
         "--file",
         required=True,
-        help="Path to the pending summaries JSON file produced by --defer-summary-file.",
+        help="Path to the pending cards JSON file produced by --defer-card-file.",
     )
     deferred_parser.add_argument(
         "--wait-pages-seconds",
@@ -179,7 +183,7 @@ def _create_watcher(
     *,
     require_feishu: bool,
     enable_llm: bool = True,
-    defer_summary_file: Path | None = None,
+    defer_card_file: Path | None = None,
 ) -> tuple[ReleaseWatcher, GitHubClient, FeishuClient | None, ReleaseSummarizer | None]:
     if require_feishu and not config.feishu_webhook_url:
         raise ConfigError(
@@ -204,7 +208,7 @@ def _create_watcher(
         if not config.llm.api_key:
             logger.warning(
                 "LLM_SUMMARY_ENABLED is true, but LLM_API_KEY is empty; "
-                "only original release cards will be sent until LLM_API_KEY is configured."
+                "falling back to raw release notes card until LLM_API_KEY is configured."
             )
         else:
             summarizer = ReleaseSummarizer(config.llm)
@@ -225,7 +229,7 @@ def _create_watcher(
         state_store,
         summarizer=summarizer,
         report_generator=report_generator,
-        defer_summary_file=defer_summary_file,
+        defer_card_file=defer_card_file,
     )
     return watcher, github_client, feishu_client, summarizer
 
@@ -258,13 +262,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         try:
             pending_path = Path(args.file)
-            sent = send_deferred_summaries(
+            sent, failed = send_deferred_cards(
                 pending_path,
                 feishu,
                 wait_pages_seconds=args.wait_pages_seconds,
             )
-            print(f"[SENT] {sent} deferred AI summary card(s).")
-            return 0
+            print(f"[SENT] {sent} deferred Feishu card(s) (failed={failed}).")
+            return 1 if failed > 0 else 0
         finally:
             feishu.close()
 
@@ -291,8 +295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 llm.close()
 
     defer_path = (
-        Path(args.defer_summary_file)
-        if getattr(args, "defer_summary_file", None)
+        Path(args.defer_card_file)
+        if getattr(args, "defer_card_file", None)
         else None
     )
 
@@ -307,7 +311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config,
                 require_feishu=not args.dry_run,
                 enable_llm=not args.no_llm,
-                defer_summary_file=defer_path,
+                defer_card_file=defer_path,
             )
         except ConfigError as exc:
             logger.error("%s", exc)
@@ -317,28 +321,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             for repo_cfg in targets:
                 try:
-                    release, cards = watcher.test_notify(repo_cfg, dry_run=args.dry_run)
+                    release, card, deferred = watcher.test_notify(
+                        repo_cfg, dry_run=args.dry_run
+                    )
                 except Exception as exc:
                     logger.error("test-notify failed for %s: %s", repo_cfg.repo, exc)
                     exit_code = 1
                     continue
 
                 if args.dry_run:
-                    for idx, card in enumerate(cards, start=1):
-                        label = "original" if idx == 1 else "ai-summary"
-                        payload = {"msg_type": "interactive", "card": card}
-                        print(f"=== {repo_cfg.repo} ({release.tag_name}) [{label}] ===")
-                        print(json.dumps(payload, indent=2, ensure_ascii=False))
+                    payload = {"msg_type": "interactive", "card": card}
+                    print(f"=== {repo_cfg.repo} ({release.tag_name}) ===")
+                    print(json.dumps(payload, indent=2, ensure_ascii=False))
                 else:
-                    if defer_path is not None and len(cards) > 1:
-                        card_desc = "original sent; AI summary deferred"
-                    elif len(cards) > 1:
-                        card_desc = "2 cards: original + AI summary"
-                    else:
-                        card_desc = "1 card: original"
+                    status = "deferred pending docs/Pages" if deferred else "sent"
                     print(
-                        f"[SENT] {repo_cfg.repo} {release.tag_name} "
-                        f"(prerelease={release.prerelease}, {card_desc})"
+                        f"[OK] {repo_cfg.repo} {release.tag_name} "
+                        f"(prerelease={release.prerelease}, 1 unified card: {status})"
                     )
             return exit_code
         finally:
@@ -357,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             config,
             require_feishu=not dry_run,
             enable_llm=not no_llm,
-            defer_summary_file=defer_path,
+            defer_card_file=defer_path,
         )
     except ConfigError as exc:
         logger.error("%s", exc)
