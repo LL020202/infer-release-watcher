@@ -12,7 +12,7 @@
       "published_display": "2026-12-25 18:21:27 CST",
       "prerelease": false,
       "upgrade_advice": "建议重点关注",
-      "tldr": "新增 Qwen4 MoE/Ergo 等模型，落地 FA4 FP8-KV 与 Humming WNA16 提速，升级 ROCm 10.1 栈。",
+      "tldr": "新增Qwen4 MoE与多款多模态模型，Hopper/Humming/ROCm算子大幅提速，Rust前端补齐Anthropic API与多项破坏性变更。",
       "model_used": "gemini-helium",
       "html_url": "https://github.com/vllm-project/vllm/releases/tag/v0.36.0"
     }

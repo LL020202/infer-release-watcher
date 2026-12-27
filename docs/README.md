@@ -9,4 +9,4 @@
 
 | 发布时间 | 框架 | 版本 | 升级建议 | 核心速览 | 深度报告 |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-25 18:21 | **vLLM** | `v0.36.0` | 🔴 建议重点关注 | 新增 Qwen4 MoE/Ergo 等模型，落地 FA4 FP8-KV 与 Humming WNA16 提速，升级 ROCm 10.1 栈。 | [📖 阅读](reports/vllm/v0.36.0.md) |
+| 2026-12-25 18:21 | **vLLM** | `v0.36.0` | 🔴 建议重点关注 | 新增Qwen4 MoE与多款多模态模型，Hopper/Humming/ROCm算子大幅提速，Rust前端补齐Anthropic API与多项破坏性变更。 | [📖 阅读](reports/vllm/v0.36.0.md) |
