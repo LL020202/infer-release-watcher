@@ -2,8 +2,8 @@
   "version": 1,
   "repos": {
     "ai-dynamo/dynamo": {
-      "etag": "W/\"4c1d532cbfa727dad6d3272a5ebc4c80a5c4523ac5252594a33ad02d414dabb0\"",
-      "last_checked_at": "2026-12-30T08:41:32Z",
+      "etag": "W/\"7d80124c6dca203f262c9806b4b778bdf8f1a51f3b332fac1ad37467b9db7067\"",
+      "last_checked_at": "2026-12-30T16:36:10Z",
       "last_tag": "v1.8.0",
       "seen_release_ids": [
         434633438,
@@ -20,8 +20,8 @@
       ]
     },
     "sgl-project/sglang": {
-      "etag": "W/\"5c011c1f207c222d1a48aa9cc400f31214085fa8aafdbd1a29b55458af41cdba\"",
-      "last_checked_at": "2026-12-30T08:41:32Z",
+      "etag": "W/\"1a81a98b37c2250b3df303f154bf887cb1f647261e67b9a4f752554d2239289c\"",
+      "last_checked_at": "2026-12-30T16:36:10Z",
       "last_tag": "v1.0.1",
       "seen_release_ids": [
         353664278,
@@ -38,8 +38,8 @@
       ]
     },
     "vllm-project/vllm": {
-      "etag": "W/\"3ffc3992e8372c8f9b01a816a5e591dc8a2f309334ea85ed1ff0df099096d2db\"",
-      "last_checked_at": "2026-12-30T08:41:31Z",
+      "etag": "W/\"13060997d3db49e639b1c3e70c67f8a80eb422e5626d2d4fa01c7b3512b99713\"",
+      "last_checked_at": "2026-12-30T16:36:09Z",
       "last_tag": "v0.36.0",
       "seen_release_ids": [
         368180220,
